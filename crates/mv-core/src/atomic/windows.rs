@@ -1,9 +1,9 @@
 //! Atomic file writes on Windows: private temp file in the target's folder,
 //! flush, one POSIX-style rename that is written through. The promises, and
 //! where they differ from `unix.rs`, are in `docs/architecture.md`, "Atomic
-//! replacement on Windows".
+//! replacement on Windows" and "Guarded folders on Windows".
 //!
-//! Guarded multi-file writes, recursive deletion and `fsync_dir` still refuse.
+//! Only `fsync_dir` still refuses.
 //! Owned reads use the handle-relative reader and inspect ownership and
 //! writing rights.
 //!
@@ -20,10 +20,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mv_win::{Directory, NameHandle};
+use mv_win::{Directory, DirectoryUse, DiskKind, EntryName, NameHandle, Owner};
 
-/// How long a rename keeps trying while another program is in the way, and how
-/// long it sleeps in between. Scanners and indexers let go within this time.
+/// How long a rename or a removal keeps trying while another program is in the
+/// way, and how long it sleeps in between. Scanners and indexers let go within
+/// this time.
 const PUBLISH_WAIT: Duration = Duration::from_secs(1);
 const PUBLISH_POLL: Duration = Duration::from_millis(20);
 
@@ -106,7 +107,7 @@ fn publish(
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     let (folder, name) = open_target_folder(path)?;
-    let (mut file, temp) = Temp::create(&folder)?;
+    let (mut file, temp) = Temp::create(&folder, ".tmp")?;
     fault(Step::Write)?;
     write(&mut file)?;
     fault(Step::Sync)?;
@@ -127,8 +128,9 @@ struct Temp {
 
 impl Temp {
     /// `.tmp` is what readers of our folders skip and clean up on every system.
-    /// The rest is as in `heavy_dir` of mv-state.
-    fn create(folder: &Directory) -> io::Result<(File, Self)> {
+    /// Lane guards start with `.lane-guard` instead, also as on Unix. The rest
+    /// is as in `heavy_dir` of mv-state.
+    fn create(folder: &Directory, start: &str) -> io::Result<(File, Self)> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         for _ in 0..8 {
             let nanos = SystemTime::now()
@@ -136,7 +138,7 @@ impl Temp {
                 .unwrap_or_default()
                 .as_nanos();
             let name = format!(
-                ".tmp-{}-{nanos}-{}",
+                "{start}-{}-{nanos}-{}",
                 std::process::id(),
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             );
@@ -255,26 +257,14 @@ fn open_target_folder(path: &Path) -> io::Result<(Directory, OsString)> {
     // Resolves a relative path and `..` by text alone, as Windows does.
     let parent = std::path::absolute(OsString::from_wide(&units[..=split]))?;
     let mut parts = parent.components();
-    let drive = match parts.next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
-            _ => return Err(invalid("network and device paths are not supported")),
-        },
-        _ => return Err(invalid("expected a path on a local drive")),
-    };
+    let drive = local_drive(parts.next())?;
     let mut folder = Directory::open_volume_root(drive)?;
     refuse_link(&folder)?;
     for part in parts {
         match part {
             Component::RootDir => {}
             Component::Normal(name) => {
-                folder = folder.open_directory(name).map_err(|error| {
-                    if error.raw_os_error() == Some(REPARSE_POINT_ENCOUNTERED) {
-                        return link_refusal();
-                    }
-                    error
-                })?;
-                refuse_link(&folder)?;
+                folder = real_folder(folder.open_directory(name))?;
             }
             Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
                 return Err(invalid("expected plain folder names on the way"));
@@ -282,6 +272,28 @@ fn open_target_folder(path: &Path) -> io::Result<(Directory, OsString)> {
         }
     }
     Ok((folder, name))
+}
+
+fn local_drive(first: Option<Component<'_>>) -> io::Result<u8> {
+    match first {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Ok(drive),
+            _ => Err(invalid("network and device paths are not supported")),
+        },
+        _ => Err(invalid("expected a path on a local drive")),
+    }
+}
+
+/// A folder that was just opened, or the refusal of a link in its place.
+fn real_folder(opened: io::Result<Directory>) -> io::Result<Directory> {
+    let folder = opened.map_err(|error| {
+        if error.raw_os_error() == Some(REPARSE_POINT_ENCOUNTERED) {
+            return link_refusal();
+        }
+        error
+    })?;
+    refuse_link(&folder)?;
+    Ok(folder)
 }
 
 fn refuse_link(folder: &Directory) -> io::Result<()> {
@@ -294,7 +306,7 @@ fn refuse_link(folder: &Directory) -> io::Result<()> {
 fn link_refusal() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "refusing a reparse point among the folders of an atomic write path",
+        "refusing a reparse point (a link, a junction, a mounted folder or a cloud placeholder)",
     )
 }
 
@@ -302,12 +314,21 @@ fn link_refusal() -> io::Error {
 /// module's tests can inject a failure, or a look at the folder, just before
 /// it. There is no step for the mode, which is part of creating the file.
 /// `Renamed` stands for a rename that happened and still reports an error.
+///
+/// The others are moments in the functions for guarded folders, between a check
+/// and what relies on it: `Folders` before the folders of a batch are checked
+/// again, `Look` before an entry is opened to be removed, `Enter` after it
+/// turned out to be a folder, and `Remove` before the removal itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Write,
     Sync,
     Rename,
     Renamed,
+    Folders,
+    Look,
+    Enter,
+    Remove,
 }
 
 /// Test-only fault seam called before each [`Step`]; otherwise `Ok(())`.
@@ -339,7 +360,6 @@ pub fn open_owned_regular(path: &Path) -> io::Result<File> {
 }
 
 fn validate_owned_target(facts: mv_win::WriteAccessFacts) -> io::Result<()> {
-    use mv_win::Owner;
     match facts.owner {
         Owner::CurrentUser | Owner::Administrators | Owner::System => {}
         Owner::Other => {
@@ -353,16 +373,390 @@ fn validate_owned_target(facts: mv_win::WriteAccessFacts) -> io::Result<()> {
     }
     Ok(())
 }
-/// Refuse before creating directories or publishing any files.
-pub fn write_atomic_files_nofollow(_dir: &Path, _files: &[(&str, &[u8], u32)]) -> io::Result<()> {
-    Err(unsupported())
+
+/// Create `dir` and atomically replace named files in it, through held folder
+/// handles. Every folder on this absolute path must be a real one on a local
+/// drive: a reparse point of any kind is refused. A folder that is missing is
+/// created private. The final folder becomes private, also if it exists; the
+/// existing ones above it are never changed.
+///
+/// Each `(name, contents, mode)` must name a single file. All arguments are
+/// checked before anything is created, so one mode with a bit for group or
+/// others refuses the whole batch with `Unsupported`: see
+/// [`write_atomic_with_mode`], whose rules for the target apply too.
+///
+/// The files are published one after the other, and the identity of every folder
+/// is checked before and after each. If one of them is replaced meanwhile, this
+/// is an error, and files may already be published in the original folder, but
+/// none in the replacement.
+///
+/// An existing final folder that is not private yet gets a new access list, and
+/// Windows then works out again what the entries in it inherit. A file in there
+/// with a second name elsewhere is one file with one list, so that follows too.
+pub fn write_atomic_files_nofollow(dir: &Path, files: &[(&str, &[u8], u32)]) -> io::Result<()> {
+    let (drive, names) = local_names(dir)?;
+    if names.is_empty() {
+        return Err(invalid("expected a folder below the root of the drive"));
+    }
+    for (name, _, _) in files {
+        mv_win::check_name(OsStr::new(name))?;
+    }
+    for (_, _, mode) in files {
+        require_private(*mode)?;
+    }
+
+    let folders = Folders::open_or_create(drive, &names)?;
+    folders.verify()?;
+    make_private(folders.last())?;
+    for (name, contents, _) in files {
+        fault(Step::Folders)?;
+        folders.verify()?;
+        let (mut file, temp) = Temp::create(folders.last(), ".lane-guard")?;
+        fault(Step::Write)?;
+        file.write_all(contents)?;
+        fault(Step::Sync)?;
+        file.sync_all()?;
+        drop(file);
+        folders.verify()?;
+        fault(Step::Rename)?;
+        temp.publish(folders.last(), OsStr::new(name), true)?;
+        folders.verify()?;
+    }
+    folders.verify()
 }
-/// Refuse before deleting any entry, including for a missing path.
-pub fn remove_dir_tree_nofollow(_path: &Path, _root: &Path) -> io::Result<bool> {
-    Err(unsupported())
+
+/// Remove a folder and everything in it. `path` must be strictly below `root`,
+/// and both absolute, on one local drive, with plain names only, spelled alike.
+/// A missing folder gives `false`. Afterwards empty parents are removed up to,
+/// but excluding, `root`.
+///
+/// Every entry is opened below the held folder that lists it, looked at through
+/// that handle, and removed through that handle. A reparse point of any kind,
+/// anywhere on the path or in the tree, is an error and stays, and so does what
+/// it points to. So is a folder that is replaced meanwhile. A read-only file is
+/// removed, and so is an entry whose name programs normally cannot use, such as
+/// one with a trailing dot.
+///
+/// A name is gone at once, also while others still have the file open. A file
+/// that is open without sharing deletion is tried again for a second, and is
+/// then an error that names it. The same holds for a folder that is a process's
+/// current folder. If that is `path` itself, nothing is removed. After any other
+/// error, what was already removed stays removed. If only an empty parent could
+/// not be removed, the text says that the tree is gone.
+///
+/// `Unsupported` names a file system without this kind of deletion; there is no
+/// weaker one instead. The work is not recursive, so a deep tree costs memory
+/// and one open handle per level, but no stack. Like the Unix function this does
+/// not wait until the deletion would survive a loss of power.
+pub fn remove_dir_tree_nofollow(path: &Path, root: &Path) -> io::Result<bool> {
+    let (drive, names) = local_names(path)?;
+    let (root_drive, root_names) = local_names(root)?;
+    let below = names.strip_prefix(root_names.as_slice());
+    let (Some((tree, above)), Some([_, ..]), true) =
+        (names.split_last(), below, drive == root_drive)
+    else {
+        return Err(invalid("cleanup path escapes root"));
+    };
+
+    let mut folders = Folders::open_drive(drive)?;
+    for name in above {
+        match real_folder(
+            folders
+                .last()
+                .open_directory_for(name, DirectoryUse::Traverse),
+        ) {
+            Ok(folder) => folders.push(name.clone(), folder),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    // The right to delete is asked for before anything in it is touched.
+    let opened = patiently(tree, || {
+        real_folder(
+            folders
+                .last()
+                .open_directory_for(tree, DirectoryUse::Remove),
+        )
+    });
+    match opened {
+        Ok(folder) => folders.push(tree.clone(), folder),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+
+    folders.verify()?;
+    // What is left to remove in the tree's folder and in each open one below.
+    let mut left = vec![folders.last().names()?];
+    while let Some(names) = left.last_mut() {
+        if let Some(name) = names.pop() {
+            if let Some(folder) = remove_unless_folder(&folders, &name)? {
+                folders.push(name, folder);
+                left.push(folders.last().names()?);
+            }
+        } else {
+            left.pop();
+            folders.verify()?;
+            let (name, folder) = folders.pop();
+            patiently(&name, || {
+                fault(Step::Remove)?;
+                mv_win::remove_entry(folder.as_handle())
+            })?;
+        }
+    }
+
+    while folders.names.len() > root_names.len() {
+        let (name, held) = folders.pop();
+        match remove_if_empty(folders.last(), &name, &held) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("the tree is removed, but not the folders above it: {error}"),
+                ))
+            }
+        }
+    }
+    Ok(true)
 }
+
+/// Remove one entry of the last folder, or hand it out open if it is a folder.
+/// One that is gone by itself counts as removed: a program that deletes in the
+/// ordinary way holds its name for a moment longer.
+fn remove_unless_folder(folders: &Folders, name: &EntryName) -> io::Result<Option<Directory>> {
+    let result = patiently(name, || {
+        folders.verify()?;
+        fault(Step::Look)?;
+        let entry = folders.last().open_entry_to_remove(name)?;
+        if mv_win::reparse_tag(entry.as_handle())?.is_some() {
+            return Err(link_refusal());
+        }
+        match mv_win::disk_kind(entry.as_handle())? {
+            DiskKind::File => {
+                fault(Step::Remove)?;
+                mv_win::remove_entry(entry.as_handle())?;
+                Ok(None)
+            }
+            DiskKind::Directory => {
+                // Listing it takes more rights than a file might grant, so it is
+                // opened again. That handle is looked at too, and is the one
+                // that is listed and removed.
+                drop(entry);
+                fault(Step::Enter)?;
+                let parent = folders.last();
+                real_folder(parent.open_directory_for(name, DirectoryUse::Remove)).map(Some)
+            }
+            DiskKind::Other => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing what is neither a file nor a folder",
+            )),
+        }
+    });
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result,
+    }
+}
+
+/// Remove the folder `name` if it is still the one that is held and nothing is
+/// in it. It is listed first, because opening it for removal fails while it is
+/// some process's current folder, which does not matter if it stays anyway.
+fn remove_if_empty(above: &Directory, name: &EntryName, held: &Directory) -> io::Result<bool> {
+    let open = |usage: DirectoryUse| -> io::Result<Directory> {
+        let folder = real_folder(above.open_directory_for(name, usage))?;
+        if mv_win::file_identity(folder.as_handle())? != mv_win::file_identity(held.as_handle())? {
+            return Err(folder_changed());
+        }
+        Ok(folder)
+    };
+    patiently(name, || {
+        if !open(DirectoryUse::List)?.names()?.is_empty() {
+            return Ok(false);
+        }
+        let folder = open(DirectoryUse::Remove)?;
+        fault(Step::Remove)?;
+        match mv_win::remove_entry(folder.as_handle()) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(error),
+        }
+    })
+}
+
+/// Try to remove `name` until it works, for as long as another program is in
+/// the way. Every error names the entry.
+fn patiently<T>(name: &EntryName, mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + PUBLISH_WAIT;
+    loop {
+        let error = match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let kind = match error.raw_os_error() {
+            Some(ACCESS_DENIED) => io::ErrorKind::PermissionDenied,
+            Some(SHARING_VIOLATION | DELETE_PENDING) => io::ErrorKind::ResourceBusy,
+            // An oplock that its holder has not given up yet.
+            None if error.kind() == io::ErrorKind::WouldBlock => io::ErrorKind::ResourceBusy,
+            _ => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("could not remove {name:?}: {error}"),
+                ))
+            }
+        };
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                kind,
+                format!(
+                    "could not remove {name:?} within {PUBLISH_WAIT:?}: another program has it \
+                     open without sharing deletion or, if it is a folder, as its current folder, \
+                     or an access list forbids it: {error}"
+                ),
+            ));
+        }
+        thread::sleep(PUBLISH_POLL);
+    }
+}
+
+/// An absolute path on a local drive as its drive and its plain names. Like the
+/// Unix functions this goes by `Path`'s components, which leave out a `.` and a
+/// repeated separator. A `..` is refused.
+fn local_names(path: &Path) -> io::Result<(u8, Vec<EntryName>)> {
+    let mut parts = path.components();
+    let drive = local_drive(parts.next())?;
+    if !path.is_absolute() {
+        return Err(invalid("expected an absolute path"));
+    }
+    let names = parts
+        .filter(|part| *part != Component::RootDir)
+        .map(|part| match part {
+            Component::Normal(name) => EntryName::new(name),
+            _ => Err(invalid("expected plain folder names in the path")),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok((drive, names))
+}
+
+/// The folders from the root of a drive down to one of them, all held open, each
+/// opened below the one before it. None is a reparse point.
+struct Folders {
+    /// One more than there are names, because the first is the drive's root.
+    held: Vec<Directory>,
+    names: Vec<EntryName>,
+}
+
+impl Folders {
+    fn open_drive(drive: u8) -> io::Result<Self> {
+        let root = Directory::open_volume_root(drive)?;
+        refuse_link(&root)?;
+        Ok(Self {
+            held: vec![root],
+            names: Vec::new(),
+        })
+    }
+
+    /// The last folder is opened so that [`make_private`] can work on it. What
+    /// is missing is created private.
+    fn open_or_create(drive: u8, names: &[EntryName]) -> io::Result<Self> {
+        let mut folders = Self::open_drive(drive)?;
+        for (index, name) in names.iter().enumerate() {
+            let usage = if index + 1 == names.len() {
+                DirectoryUse::Restrict
+            } else {
+                DirectoryUse::Traverse
+            };
+            let parent = folders.last();
+            let mut opened = real_folder(parent.open_directory_for(name, usage));
+            if matches!(&opened, Err(error) if error.kind() == io::ErrorKind::NotFound) {
+                opened = match parent.create_private_directory(name) {
+                    // Somebody else was faster, so it is an existing one.
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        real_folder(parent.open_directory_for(name, usage))
+                    }
+                    created => real_folder(created),
+                };
+            }
+            folders.push(name.clone(), opened?);
+        }
+        Ok(folders)
+    }
+
+    fn last(&self) -> &Directory {
+        self.held.last().expect("the drive's root is held")
+    }
+
+    fn push(&mut self, name: EntryName, folder: Directory) {
+        self.names.push(name);
+        self.held.push(folder);
+    }
+
+    fn pop(&mut self) -> (EntryName, Directory) {
+        let name = self.names.pop().expect("the drive's root is never removed");
+        (name, self.held.pop().expect("every name has its folder"))
+    }
+
+    /// Whether every name still leads to the folder that is held.
+    fn verify(&self) -> io::Result<()> {
+        for ((above, name), held) in self.held.iter().zip(&self.names).zip(&self.held[1..]) {
+            let entry = match above.open_entry_for_query(name) {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(folder_changed())
+                }
+                Err(error) => return Err(error),
+            };
+            // An empty folder can become a junction and keep its identity.
+            if mv_win::reparse_tag(entry.as_handle())?.is_some()
+                || mv_win::file_identity(entry.as_handle())?
+                    != mv_win::file_identity(held.as_handle())?
+            {
+                return Err(folder_changed());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn folder_changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "a directory changed during the operation",
+    )
+}
+
+/// The Windows form of mode `0700` for a folder that is held open. It has the
+/// rules of `tighten` in `lock/windows.rs`.
+fn make_private(folder: &Directory) -> io::Result<()> {
+    let refused = |message: &str| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    let handle = folder.as_handle();
+    let volume = mv_win::volume_facts(handle)?;
+    if !volume.enforces_access_lists {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "the volume uses {}, which does not enforce access lists, so the folder cannot \
+                 be private",
+                volume.filesystem.display()
+            ),
+        ));
+    }
+    let facts = mv_win::access_facts(handle)?;
+    match facts.owner {
+        Owner::CurrentUser | Owner::Administrators | Owner::System => {}
+        Owner::Other => return refused("the folder belongs to another user"),
+    }
+    if facts.private {
+        return Ok(());
+    }
+    mv_win::restrict_access_to_owner(handle, true)?;
+    if !mv_win::access_facts(handle)?.private {
+        return refused("Windows did not keep the private access list of the folder");
+    }
+    Ok(())
+}
+
 /// Refuse rather than silently weaken the durability contract: Windows documents
-/// no way to flush a folder. The atomic writes above do not need it.
+/// no way to flush a folder. The functions above do not call it.
 pub fn fsync_dir(_dir: &Path) -> io::Result<()> {
     Err(unsupported())
 }
@@ -389,7 +783,7 @@ pub fn create_owner_read_write_only(path: &Path, contents: &[u8]) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mv_win::{access_facts, open_for_access_query, AccessFacts, Owner};
+    use mv_win::{access_facts, open_for_access_query, AccessFacts};
     use std::cell::RefCell;
     use std::fs;
     use std::process::Command;
@@ -571,6 +965,268 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// A hook that runs `act` before the `nth` (1-based) occurrence of `step`.
+    fn at_nth(
+        step: Step,
+        nth: usize,
+        mut act: impl FnMut() -> io::Result<()>,
+    ) -> impl FnMut(Step) -> io::Result<()> {
+        let mut seen = 0;
+        move |at| {
+            if at == step {
+                seen += 1;
+                if seen == nth {
+                    return act();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn junction(root: &Path, name: &str, target: &str) {
+        // Relative names, so the temporary path never needs cmd quoting.
+        let output = Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J", name, target])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink failed: {output:?}");
+    }
+
+    /// Fails if a failure on the second file undoes the first, tears the second
+    /// or leaves a temporary file, or if a step is never reached.
+    #[test]
+    fn a_failure_in_a_batch_keeps_earlier_files_and_leaves_no_temp() {
+        for step in [
+            Step::Folders,
+            Step::Write,
+            Step::Sync,
+            Step::Rename,
+            Step::Renamed,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("bin");
+            let old: [(&str, &[u8], u32); 2] =
+                [("first", b"old-1", 0o600), ("second", b"old-2", 0o600)];
+            let new: [(&str, &[u8], u32); 2] =
+                [("first", b"new-1", 0o600), ("second", b"new-2", 0o600)];
+            write_atomic_files_nofollow(&dir, &old).unwrap();
+            let fail = || Err(io::Error::other("injected failure"));
+            let error = with_fault(at_nth(step, 2, fail), || {
+                write_atomic_files_nofollow(&dir, &new)
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("injected failure"), "{error}");
+            assert_eq!(fs::read(dir.join("first")).unwrap(), b"new-1", "{step:?}");
+            let second: &[u8] = if step == Step::Renamed {
+                b"new-2"
+            } else {
+                b"old-2"
+            };
+            assert_eq!(fs::read(dir.join("second")).unwrap(), second, "{step:?}");
+            assert_eq!(names(&dir), ["first", "second"], "{step:?}");
+            assert_eq!(names(root.path()), ["bin"], "{step:?}");
+        }
+    }
+
+    /// Fails if the final folder is made private only after a file is in it, if
+    /// the temporary file has another name than on Unix, or if it is ever open
+    /// to others. The folder must start loose.
+    #[test]
+    fn a_batch_makes_the_folder_private_first_and_every_file_from_its_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let loose = loose_folder(root.path());
+        assert!(!facts(&loose).private);
+        let folder = loose.clone();
+        let mut seen = 0;
+        with_fault(
+            move |step| {
+                assert!(facts(&folder).private, "{step:?}");
+                if STEPS.contains(&step) {
+                    let names = names(&folder);
+                    assert_eq!(names.len(), 1, "{names:?}");
+                    assert!(names[0].starts_with(".lane-guard-"), "{names:?}");
+                    assert_eq!(facts(&folder.join(&names[0])), MINE, "{step:?}");
+                    seen += 1;
+                }
+                // Reached only if all three were seen.
+                assert!(step != Step::Renamed || seen == STEPS.len());
+                Ok(())
+            },
+            || write_atomic_files_nofollow(&loose, &[("tool", b"secret", 0o700)]).unwrap(),
+        );
+        assert_eq!(facts(&loose.join("tool")), MINE);
+        assert_eq!(names(&loose), ["tool"]);
+    }
+
+    /// Fails if a batch goes on after its folder was replaced, or writes into
+    /// the replacement, be it a real folder or a junction. What was published
+    /// before stays in the original folder.
+    #[test]
+    fn a_batch_stops_when_its_folder_is_replaced() {
+        for link in [false, true] {
+            let sandbox = tempfile::tempdir().unwrap();
+            let root = sandbox.path().to_owned();
+            let dir = root.join("parent/bin");
+            write_atomic_files_nofollow(
+                &dir,
+                &[("first", b"old-1", 0o600), ("second", b"old-2", 0o600)],
+            )
+            .unwrap();
+            let victim = root.join("victim");
+            fs::create_dir(&victim).unwrap();
+            fs::write(victim.join("first"), "marker-1").unwrap();
+            fs::write(victim.join("second"), "marker-2").unwrap();
+
+            let base = root.clone();
+            let swap = move || {
+                fs::rename(base.join("parent/bin"), base.join("moved"))?;
+                if link {
+                    junction(&base, r"parent\bin", "victim");
+                    return Ok(());
+                }
+                fs::rename(base.join("victim"), base.join("parent/bin"))
+            };
+            let error = with_fault(at_nth(Step::Folders, 2, swap), || {
+                write_atomic_files_nofollow(
+                    &dir,
+                    &[("first", b"new-1", 0o600), ("second", b"new-2", 0o600)],
+                )
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("directory changed"), "{error}");
+            let moved = root.join("moved");
+            assert_eq!(fs::read(moved.join("first")).unwrap(), b"new-1");
+            assert_eq!(fs::read(moved.join("second")).unwrap(), b"old-2");
+            assert_eq!(names(&moved), ["first", "second"]);
+            assert_eq!(fs::read(dir.join("first")).unwrap(), b"marker-1");
+            assert_eq!(fs::read(dir.join("second")).unwrap(), b"marker-2");
+            assert_eq!(names(&dir), ["first", "second"]);
+        }
+    }
+
+    /// Settles what Windows does when a folder is moved away while something
+    /// below it is held open: Microsoft documents a refusal for files. Run it
+    /// with `--nocapture` to see the answers. It passes for a refusal and for a
+    /// move, because either must end the batch. It fails if anything gets into
+    /// the replacement or if a temporary file stays.
+    #[test]
+    fn moving_a_folder_of_a_batch_in_use_redirects_nothing() {
+        for (step, swapped) in [
+            (Step::Folders, "parent"),
+            (Step::Write, "parent/bin"),
+            (Step::Rename, "parent/bin"),
+        ] {
+            let sandbox = tempfile::tempdir().unwrap();
+            let root = sandbox.path().to_owned();
+            let dir = root.join("parent/bin");
+            write_atomic_files_nofollow(&dir, &[("tool", b"old", 0o600)]).unwrap();
+            fs::create_dir_all(root.join("victim/bin")).unwrap();
+            fs::write(root.join("victim/bin/marker"), "marker").unwrap();
+            fs::write(root.join("victim/marker"), "marker").unwrap();
+
+            let base = root.clone();
+            let swap = move || {
+                let moved = fs::rename(base.join(swapped), base.join("moved"));
+                println!("moving {swapped} away before {step:?}: {moved:?}");
+                moved?;
+                junction(&base, &swapped.replace('/', r"\"), "victim");
+                Ok(())
+            };
+            with_fault(at_nth(step, 1, swap), || {
+                write_atomic_files_nofollow(&dir, &[("tool", b"new", 0o600)])
+            })
+            .unwrap_err();
+            assert_eq!(names(&root.join("victim")), ["bin", "marker"]);
+            assert_eq!(names(&root.join("victim/bin")), ["marker"]);
+            let original = match (root.join("moved").exists(), swapped) {
+                (false, _) => dir,
+                (true, "parent") => root.join("moved/bin"),
+                (true, _) => root.join("moved"),
+            };
+            assert_eq!(names(&original), ["tool"], "{step:?}");
+            // After the last check the file still gets its name, but only in the
+            // folder that is held.
+            let tool = fs::read(original.join("tool")).unwrap();
+            assert!(tool == b"old" || (tool == b"new" && step == Step::Rename));
+        }
+    }
+
+    /// Fails if a delete follows a folder that became a junction after it was
+    /// checked, at any of the moments when it can: while the tree's own folder
+    /// or one below it is being emptied, and between looking at a folder and
+    /// opening it. The marker outside must stay byte for byte.
+    #[test]
+    fn a_folder_swapped_for_a_junction_during_a_delete_leads_nowhere() {
+        for (step, nth, swapped, message, files_left) in [
+            (Step::Look, 1, "tree", "directory changed", 2),
+            (Step::Look, 2, "tree/inner", "directory changed", 1),
+            (Step::Enter, 1, "tree/inner", "reparse point", 2),
+        ] {
+            let sandbox = tempfile::tempdir().unwrap();
+            let root = sandbox.path().to_owned();
+            fs::create_dir_all(root.join("tree/inner")).unwrap();
+            fs::write(root.join("tree/inner/a"), "inside").unwrap();
+            fs::write(root.join("tree/inner/b"), "inside").unwrap();
+            // The same names outside, so that a followed junction finds them.
+            fs::create_dir_all(root.join("outside/inner")).unwrap();
+            for name in ["a", "b", "inner/a", "inner/b"] {
+                fs::write(root.join("outside").join(name), "marker").unwrap();
+            }
+
+            let base = root.clone();
+            let swap = move || {
+                fs::rename(base.join(swapped), base.join("moved"))?;
+                junction(&base, &swapped.replace('/', r"\"), "outside");
+                Ok(())
+            };
+            let error = with_fault(at_nth(step, nth, swap), || {
+                remove_dir_tree_nofollow(&root.join("tree"), &root)
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains(message), "{swapped}: {error}");
+            assert_eq!(names(&root.join("outside")), ["a", "b", "inner"]);
+            for name in ["a", "b", "inner/a", "inner/b"] {
+                assert_eq!(
+                    fs::read(root.join("outside").join(name)).unwrap(),
+                    b"marker",
+                    "{swapped}: {name}"
+                );
+            }
+            // The junction itself stays, and leads to the marker.
+            assert_eq!(fs::read(root.join(swapped).join("a")).unwrap(), b"marker");
+            let original = if swapped == "tree" {
+                root.join("moved/inner")
+            } else {
+                root.join("moved")
+            };
+            assert_eq!(names(&original).len(), files_left, "{swapped}");
+        }
+    }
+
+    /// Fails if an entry is looked at and then deleted by its name: another file
+    /// takes the name in between, and that one must stay. The one that was
+    /// looked at goes, although it has another name by then.
+    #[test]
+    fn a_file_swapped_after_the_look_is_not_the_one_that_is_deleted() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().to_owned();
+        fs::create_dir(root.join("tree")).unwrap();
+        fs::write(root.join("tree/file"), "looked at").unwrap();
+        let base = root.clone();
+        let swap = move || {
+            fs::rename(base.join("tree/file"), base.join("moved"))?;
+            fs::write(base.join("tree/file"), "new")
+        };
+        let error = with_fault(at_nth(Step::Remove, 1, swap), || {
+            remove_dir_tree_nofollow(&root.join("tree"), &root)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty, "{error}");
+        assert_eq!(fs::read(root.join("tree/file")).unwrap(), b"new");
+        assert_eq!(names(&root), ["tree"]);
     }
 
     /// A folder in `root` that grants everyone full access to what is created

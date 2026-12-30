@@ -1,8 +1,8 @@
-//! Byte-range locks and immediate removal of queue-ticket names.
+//! Byte-range locks, and immediate removal of queue tickets and other entries.
 
 use std::fs::File;
 use std::io;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
@@ -19,10 +19,14 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfoEx, LockFileEx, SetFileInformationByHandle, UnlockFile,
-    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+    FILE_DISPOSITION_INFO_EX_FLAGS, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
 };
 use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+
+use crate::file::volume_facts;
+use crate::private::{current_user, sid_text};
 
 /// The Windows on-disk lock agreement: one byte at offset 2^62.
 ///
@@ -122,12 +126,70 @@ pub fn unlock(file: &File) -> io::Result<()> {
 ///
 /// Microsoft: [FILE_DISPOSITION_INFORMATION_EX](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex).
 pub fn remove_file_posix(handle: OwnedHandle) -> io::Result<()> {
+    delete_posix(handle.as_handle(), 0).map_err(|error| {
+        if is_unknown_request(&error) {
+            return io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("POSIX queue-ticket deletion is unavailable: {error}"),
+            );
+        }
+        error
+    })
+}
+
+/// Remove the very file, empty folder or link that this handle is open on,
+/// whatever its name is by now. The handle needs DELETE access: see
+/// [`crate::Directory::open_entry_to_remove`] and
+/// [`crate::DirectoryUse::Remove`]. A link is removed itself, never followed,
+/// so a caller that must not remove links asks for the reparse tag first.
+///
+/// The name is gone as soon as this handle is closed, also while others still
+/// have the entry open. A read-only file is removed too. A folder with
+/// something in it is `DirectoryNotEmpty` and stays.
+///
+/// There is no fallback to ordinary deletion, which would keep the name until
+/// the last handle is closed: `Unsupported` names the file system.
+///
+/// Microsoft: [FILE_DISPOSITION_INFORMATION_EX](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex).
+/// The page does not mention folders.
+pub fn remove_entry(handle: BorrowedHandle<'_>) -> io::Result<()> {
+    delete_posix(handle, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE).map_err(|error| {
+        if is_unknown_request(&error) {
+            let filesystem = volume_facts(handle).map_or_else(
+                |_| "unknown".to_owned(),
+                |volume| volume.filesystem.to_string_lossy().into_owned(),
+            );
+            return io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the file system {filesystem}, or this version of Windows, cannot remove a \
+                     name at once (POSIX deletion): {error}"
+                ),
+            );
+        }
+        error
+    })
+}
+
+/// What Windows answers to a request that a file system or an older version
+/// does not know.
+fn is_unknown_request(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
+    )
+}
+
+fn delete_posix(
+    handle: BorrowedHandle<'_>,
+    extra: FILE_DISPOSITION_INFO_EX_FLAGS,
+) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | extra,
     };
-    // SAFETY: OwnedHandle keeps the handle live through the call and closes
-    // it before return. `info` has the exact type and size required by this
-    // information class, and remains live for the synchronous call.
+    // SAFETY: BorrowedHandle keeps the handle open for the call. `info` has
+    // the exact type and size required by this information class, and remains
+    // live for the synchronous call.
     let ok = unsafe {
         SetFileInformationByHandle(
             handle.as_raw_handle(),
@@ -136,25 +198,18 @@ pub fn remove_file_posix(handle: OwnedHandle) -> io::Result<()> {
             size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
         )
     };
-    if ok != 0 {
-        return Ok(());
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
     }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error().map(|code| code as u32) {
-        Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("POSIX queue-ticket deletion is unavailable: {error}"),
-            ))
-        }
-        _ => Err(error),
-    }
+    Ok(())
 }
 
 /// Replace an existing object's DACL with protected full-access grants for
-/// its owner, SYSTEM and Administrators. Does not change the owner, contents
-/// or name. The handle needs READ_CONTROL and WRITE_DAC. Callers decide which
-/// owners to trust and verify the resulting access facts themselves.
+/// its owner, the current user, SYSTEM and Administrators. The current user is
+/// named because an object that belongs to Administrators would otherwise shut
+/// out a process of the same person that is not elevated. Does not change the
+/// owner, contents or name. The handle needs READ_CONTROL and WRITE_DAC. Callers
+/// decide which owners to trust and verify the resulting access facts themselves.
 ///
 /// This is the handle equivalent of tightening an existing Unix lock file.
 /// New files must instead use [`crate::create_private_file`] so they are
@@ -212,10 +267,12 @@ pub fn restrict_access_to_owner(handle: BorrowedHandle<'_>, folder: bool) -> io:
         String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
     };
     let down = if folder { "OICI" } else { "" };
-    let sddl: Vec<u16> = format!("D:P(A;{down};FA;;;{owner})(A;{down};FA;;;SY)(A;{down};FA;;;BA)")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let mut sddl = format!("D:P(A;{down};FA;;;{owner})(A;{down};FA;;;SY)(A;{down};FA;;;BA)");
+    let user = sid_text(&current_user()?);
+    if user != owner {
+        sddl.push_str(&format!("(A;{down};FA;;;{user})"));
+    }
+    let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut restricted = null_mut();
     // SAFETY: sddl is live and NUL-terminated; restricted is a writable output.
     // The returned descriptor is owned by Allocation until after SetSecurityInfo.
@@ -296,7 +353,6 @@ mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };

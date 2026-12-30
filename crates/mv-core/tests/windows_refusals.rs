@@ -1,7 +1,8 @@
 //! Windows placeholders must refuse before touching caller-owned data.
 //!
 //! `atomic::create_owner_read_write_only` works and is tested beside its code,
-//! and the atomic writers in `windows_atomic.rs`.
+//! the atomic writers in `windows_atomic.rs`, and the guarded writes and the
+//! recursive deletion in `windows_guarded.rs`.
 #![cfg(windows)]
 
 use std::cell::Cell;
@@ -63,12 +64,6 @@ fn every_unported_filesystem_entry_point_refuses_without_changes() {
     fs::write(root.join("tree/child"), b"keep this child").unwrap();
     let before = snapshot(root);
     for path in [root.join("tree"), root.join("missing/parent")] {
-        refused(
-            root,
-            &before,
-            atomic::write_atomic_files_nofollow(&path, &[("child", b"replace", 0o600)]),
-        );
-        refused(root, &before, atomic::remove_dir_tree_nofollow(&path, root));
         refused(root, &before, atomic::fsync_dir(&path));
     }
     #[cfg(feature = "test-support")]

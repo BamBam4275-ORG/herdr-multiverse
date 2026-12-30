@@ -358,7 +358,7 @@ pub(crate) fn current_user() -> io::Result<Vec<u8>> {
 }
 
 /// `sid` in the `S-1-...` form. It must be a whole SID.
-fn sid_text(sid: &[u8]) -> String {
+pub(crate) fn sid_text(sid: &[u8]) -> String {
     let authority = sid[2..8]
         .iter()
         .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));

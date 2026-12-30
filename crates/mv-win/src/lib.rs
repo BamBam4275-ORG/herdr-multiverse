@@ -10,6 +10,8 @@
 
 #[cfg(windows)]
 mod file;
+#[cfg(any(windows, test))]
+mod list;
 #[cfg(windows)]
 mod lock;
 #[cfg(any(windows, test))]
@@ -27,7 +29,7 @@ pub use file::{
     volume_facts, DiskKind, FileIdentity, VolumeFacts,
 };
 #[cfg(windows)]
-pub use open::{check_name, Directory};
+pub use open::{check_name, Directory, DirectoryUse, EntryName};
 #[cfg(windows)]
 pub use private::{
     access_facts, create_private_dir, create_private_file, write_access_facts, AccessFacts, Owner,
@@ -40,6 +42,6 @@ pub use rename::{create_unpublished_file, NameHandle};
 
 #[cfg(windows)]
 pub use lock::{
-    refuse_lock_handover_to_child, remove_file_posix, restrict_access_to_owner, try_lock_exclusive,
-    try_lock_shared, unlock, LOCK_BYTE_OFFSET,
+    refuse_lock_handover_to_child, remove_entry, remove_file_posix, restrict_access_to_owner,
+    try_lock_exclusive, try_lock_shared, unlock, LOCK_BYTE_OFFSET,
 };

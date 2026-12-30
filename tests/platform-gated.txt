@@ -38,7 +38,16 @@ all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	replacement_is_a_ne
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	sidecar_preserves_existing_parent_access_and_creates_private_missing_parents
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	stopped_waiter_is_passed_but_keeps_its_ticket
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	timing_and_empty_guard_access_do_not_touch_the_filesystem
+any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::a_junction_is_seen_as_itself_and_never_entered
+any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::a_name_is_gone_at_once_unless_a_reader_does_not_share_deletion
+any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::a_new_folder_is_private_in_a_loose_one
+any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::lists_more_names_than_one_buffer_holds_and_unusual_ones
+any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::only_an_empty_folder_is_removed
+any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::removes_exactly_the_listed_entry_also_a_read_only_one
+any (windows, test) && test	crates/mv-win/src/list.rs	tests::reads_every_name_but_the_dot_entries
+any (windows, test) && test	crates/mv-win/src/list.rs	tests::refuses_a_damaged_listing
 any (windows, test) && test	crates/mv-win/src/open.rs	tests::accepts_plain_components
+any (windows, test) && test	crates/mv-win/src/open.rs	tests::listed_names_are_refused_only_if_they_are_not_one_entry
 any (windows, test) && test	crates/mv-win/src/open.rs	tests::rejects_paths_devices_streams_and_ambiguous_names
 feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_dir_all_protects_new_components_under_umask
 feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_dir_all_repairs_existing_leaf_under_umask
@@ -227,6 +236,20 @@ windows	crates/mv-core/tests/windows_atomic.rs	every_private_mode_creates_and_re
 windows	crates/mv-core/tests/windows_atomic.rs	only_one_of_two_writers_publishes_a_new_file
 windows	crates/mv-core/tests/windows_atomic.rs	paths_without_a_plain_name_or_a_local_folder_are_refused
 windows	crates/mv-core/tests/windows_atomic.rs	two_writers_and_a_reader_never_see_a_mixed_or_missing_file
+windows	crates/mv-core/tests/windows_guarded.rs	a_batch_creates_private_folders_and_leaves_the_ones_above_alone
+windows	crates/mv-core/tests/windows_guarded.rs	a_batch_refuses_a_link_at_every_depth
+windows	crates/mv-core/tests/windows_guarded.rs	a_batch_replaces_a_file_link_and_a_read_only_file_but_no_folder
+windows	crates/mv-core/tests/windows_guarded.rs	a_batch_with_a_bad_argument_creates_nothing
+windows	crates/mv-core/tests/windows_guarded.rs	a_current_folder_cannot_be_removed
+windows	crates/mv-core/tests/windows_guarded.rs	a_deep_tree_and_a_long_path_work
+windows	crates/mv-core/tests/windows_guarded.rs	a_delete_stops_at_a_file_link_and_keeps_a_hard_linked_file
+windows	crates/mv-core/tests/windows_guarded.rs	a_delete_stops_at_a_folder_link_at_every_depth
+windows	crates/mv-core/tests/windows_guarded.rs	a_delete_with_a_bad_argument_removes_nothing
+windows	crates/mv-core/tests/windows_guarded.rs	a_file_open_with_delete_sharing_does_not_stop_a_delete
+windows	crates/mv-core/tests/windows_guarded.rs	a_file_open_without_delete_sharing_is_an_error_after_a_bounded_time
+windows	crates/mv-core/tests/windows_guarded.rs	a_whole_tree_is_removed_with_every_kind_of_name
+windows	crates/mv-core/tests/windows_guarded.rs	an_existing_final_folder_becomes_private_and_nothing_outside_changes
+windows	crates/mv-core/tests/windows_guarded.rs	empty_parents_go_up_to_the_root_or_the_first_with_something_in_it
 windows	crates/mv-core/tests/windows_locks.rs	a_killed_holder_releases_to_a_new_process_within_the_deadline
 windows	crates/mv-core/tests/windows_locks.rs	lock_process_helper
 windows	crates/mv-core/tests/windows_locks.rs	shared_process_holder_allows_shared_but_excludes_exclusive
@@ -242,11 +265,17 @@ windows	crates/mv-core/tests/windows_secure_open.rs	refuses_file_directory_and_d
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_junctions_above_root_at_root_and_at_every_relative_depth
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_network_device_and_drive_relative_paths
 windows	crates/mv-core/tests/windows_secure_open.rs	replacement_while_open_keeps_the_old_reader
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_batch_makes_the_folder_private_first_and_every_file_from_its_creation
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_batch_stops_when_its_folder_is_replaced
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_failure_at_any_step_keeps_the_old_file_and_leaves_no_temp
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_failure_at_any_step_of_a_new_file_publishes_nothing
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_failure_in_a_batch_keeps_earlier_files_and_leaves_no_temp
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_file_swapped_after_the_look_is_not_the_one_that_is_deleted
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_folder_swapped_for_a_junction_during_a_delete_leads_nowhere
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::an_error_after_the_rename_keeps_the_new_file_and_says_so
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::create_owner_read_write_only_is_private_in_a_folder_open_to_everyone
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::create_owner_read_write_only_refuses_an_existing_file_and_a_missing_folder
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::moving_a_folder_of_a_batch_in_use_redirects_nothing
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::only_modes_without_group_and_other_bits_are_private
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::owned_target_policy_requires_a_trusted_owner_and_writers
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::the_temporary_file_is_private_at_every_step_in_a_loose_folder

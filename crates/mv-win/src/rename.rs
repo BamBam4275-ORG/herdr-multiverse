@@ -28,7 +28,7 @@ use crate::file::{file_identity, volume_facts};
 use crate::lock::remove_file_posix;
 use crate::open::component_units;
 use crate::private::{confirm, current_user, require_access_lists, Descriptor};
-use crate::Directory;
+use crate::{Directory, EntryName};
 
 /// Create a private file called `name` in `folder`, and return it open for
 /// reading and writing, with a second handle that can rename or remove it.
@@ -157,7 +157,7 @@ impl NameHandle {
 
     /// Whether this very file is what has the name `name` in `folder`.
     pub fn has_name(&self, folder: &Directory, name: &OsStr) -> io::Result<bool> {
-        match folder.open_entry_for_query(name) {
+        match folder.open_entry_for_query(&EntryName::new(name)?) {
             // Both handles are open, so equal ids mean the same file.
             Ok(entry) => {
                 Ok(file_identity(entry.as_handle())? == file_identity(self.0.as_handle())?)
