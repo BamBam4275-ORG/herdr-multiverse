@@ -9,6 +9,493 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.86] - 2026-12-29
+
+Upgrade notes: two changes reach every project. A lane may use the shared
+build host only when its brief names the exact command, so write that command
+into the brief. The role prompts changed, so `multiverse check` reports running
+coordinators as stale until each one is reseeded; do that while its pane is
+idle, without an open prompt or a half-typed line.
+
+### Added
+
+- Plugin: an action run from a linked checkout warns once on stderr when
+  `bin/multiverse --version` differs from the version in `herdr-plugin.toml`,
+  as after a pull without a rebuild. The action still runs and keeps its exit
+  status.
+- Release: added `scripts/gate.sh` for the full build-host checks through
+  `multiverse heavy run`, including required heavy-suite integration in an
+  invocation-owned private fixture root. Cache paths come from the host
+  environment, concurrency is capped at four, and cleanup removes only that
+  invocation's root. The release checklist now uses the existing local
+  installer after Release succeeds and documents its rollback limits.
+- CLI: `multiverse pickers` lists panes with an open picker (Herdr
+  `blocked`, or a visible AskUserQuestion / menu footer, including
+  `done`+menu) and `--focus N|PANE` jumps to that pane via `herdr pane
+  focus` only. Never types into the target, never answers, never mails.
+  Plugin action `multiverse-pickers` opens or focuses the pickers pane.
+- Docs: added `docs/windows-wsl.md`, a short guide to running Multiverse on
+  Windows through WSL until native support exists. It lists what was tested
+  and what was not. The README and `docs/install.md` link to it.
+- Docs: `docs/install.md` now says how to put the `multiverse` command on your
+  `PATH` after a first `herdr plugin install`, and that an upgrade may need the
+  link changed. The README quick start points to it.
+- Sweep: `sweep --tick` mails the hub once when a project's own Nexus pane has
+  sat on a login, usage-limit, update, trust, permission or unreadable menu
+  prompt for `liveness_check_after_minutes`. The message names the project,
+  pane, duration and kind of prompt, never the pane's text. The tick no longer
+  sends its heartbeat into a vendor's login screen; an answer that only quotes
+  login text, or asks about a usage limit, still gets it. An answer that talks
+  about or quotes any of these prompts is not mailed. A decision picker worded
+  like a permission or usage question keeps its own report, with its question
+  and options.
+- Doctor: `doctor` warns, without changing its exit code, when a project's
+  `roster.toml` puts a vendor in a role chain that `config.toml`'s chain for
+  that role leaves out.
+- CLI: `multiverse web` opens a small page in your browser that shows every
+  project's open decision cards, and one click answers an ordinary one. Ordinary
+  means that the asker used the new `backlog ask --ordinary`, that no text on
+  the card is about deleting, stopping, spending, credentials, production or a
+  release, that the word check can read all of it (Latin letters, no hidden
+  characters), and that the card did not change since it was shown. All other
+  cards are answered in the hub pane. The answer is recorded as `answered on the
+  local page`, not as the human's words, and never approves any of those steps.
+  It keeps the number and text of the option you clicked. If the card changes
+  after it, the answer no longer counts, and the page and `backlog show` say so.
+  The page listens on 127.0.0.1 only, opens through a link that works once
+  within 2 minutes, and takes answers for 8 hours. Started by an agent or with
+  `MULTIVERSE_READ_ONLY=1`, it only shows the cards. It stops on Ctrl-C or after
+  15 minutes without use. macOS and Linux.
+- CLI: `multiverse pickers --decisions` lists the same cards in the terminal and
+  shows whether an answer still waits for the hub. The pickers pane shows this
+  list too. `multiverse pickers --pass-on <card>`, run in the hub's own claimed
+  session, sends the recorded answer to the card's project once and prints what
+  it sent; no option text passes through a shell. Reseed running Nexuses to pick
+  up the new rules.
+- `worktrees --prune` now also removes the Codex, Grok and Antigravity
+  folder-trust entries that Multiverse added for a lane whose worktree is
+  gone, including one left by a dispatch or queue drain that was killed
+  before its lane was admitted. Each entry is recorded in fleet state before
+  it is added. A project root's entry, one that was there before, one changed
+  since, and one added by an earlier version are kept. An entry that cannot be
+  removed is a warning, and the next prune tries again. `--dry-run` lists the
+  entries and writes nothing. Adding and removing entries rechecks the store
+  just before publication and retries changed snapshots up to three times;
+  a store that keeps changing is left alone, with removal records kept for
+  retry. A vendor write in the final check/rename window can still be lost.
+
+### Changed
+
+- Dispatch: a `-N` retry never runs beside the run it retries. If the original
+  is alive, or Herdr cannot say, no retry starts; an original wrongly recorded
+  failed-to-start is adopted instead. Previously the retry started alongside a
+  working original. This also holds for queued `-N` tickets.
+- Dispatch: when a retry is needed, the original's pane is closed and confirmed
+  gone before the retry starts, including a failed start's kept pane.
+- Dispatch: every retry records why it runs (`retry_of=` and `retry_reason=` on
+  its `event=dispatch` line) and prints it on stderr.
+- Release: a `v*` tag now builds and publishes nothing unless the tagged
+  commit is on `main` and both CI and conformance passed for exactly that
+  commit. `verify-version` polls those runs for up to 45 minutes; a red,
+  missing, or late run blocks the release with a message naming it.
+- Release: the Linux binaries are now built in an Ubuntu 20.04 image pinned
+  by digest, so they run on hosts with glibc 2.31 or newer. The install guide
+  states that minimum.
+- Dispatch: an agent stopped at its vendor's folder-trust screen or a
+  permission prompt now counts as still starting. If the screen is still up
+  when the start wait ends, dispatch prints `waiting at <screen>` and waits
+  once more, 120 seconds by default (`start_screen_wait_seconds`, `0` turns it
+  off). A screen still up after that ends the dispatch as before, with the
+  screen in the evidence file. Multiverse never answers it.
+- Worktrees: `--prune --deep --yes` now removes
+  `.multiverse/evidence/<task>-failed-to-start.txt` files older than 30 days.
+  It keeps files a breaker entry names and files of tasks with no recorded
+  outcome. No other evidence file is touched.
+- State: appends to `routing.log` no longer write `routing.log.index`, which
+  nothing read. `routing.log.index.fp` stays, without its `index_len`,
+  `index_mtime_secs`, `index_mtime_nanos` and `count` fields. An existing
+  index file is ignored and can be deleted; an existing fingerprint still
+  works.
+- Dispatch queue: a drain now fills every free slot at once. It reserves a
+  ticket per free slot under the lock, with the same caps and fairness, then
+  starts and prompts those agents in parallel. Each start can take minutes, and
+  they used to run one after another while other slots stayed free. A start that
+  fails drops only its own ticket.
+- Dispatch queue: Ctrl-C or SIGTERM during a drain ends every `lane_setup`
+  command that is running, now that several can run at once.
+- Dispatch: when a lane is recorded failed-to-start and its screen has been
+  saved, its pane is now closed, along with the workspace if the dispatch
+  opened one. Dispatch checks that the pane is gone and says so, with the path
+  of the saved screen. A pane whose agent is alive and on the task's brief is
+  never closed, and neither is one that Herdr cannot confirm is the task's own.
+- `tasks --reclaimable` now lists every failed-to-start lane whose pane is
+  still open, including older ones and panes with no agent in them. `--yes`
+  closes those that nothing alive is using.
+- Release: the local installer and build-host gate now require their source
+  commit to be an ancestor of freshly fetched origin/main before proceeding.
+  Fetches use a private ref, noninteractive SSH, a bounded deadline and one
+  retry after five seconds. Each real invocation records its ancestry decision
+  in the checkout's Git directory; installer dry runs leave no record.
+- Dispatch: a live dispatch links every known backlog card whose id appears
+  in the title or goal. Previously it linked only when the title was exactly
+  a card id, so a merge never closed a named card.
+- Dispatch: `--covers-card` (or a standalone `covers-card` token in the title
+  or goal) marks the lane as covering those cards. A merge then closes them.
+  Without it, a merge annotates each linked card with the merge commit and
+  leaves it open.
+- Dispatch: read-only roles preserve the writer’s card link and coverage flag.
+  Partial-merge cleanup clears only the finished task’s link, preserving any
+  newer dispatch linked before the cleanup takes its lock.
+- Every worker brief and both Nexus seeds now carry a short rule on deleting
+  files: prefer a fresh folder over a delete, never delete through a variable
+  that can be empty or with a wildcard behind one, name each file, and keep a
+  delete out of commands that do other work. `check` reports project seeds
+  written before this as stale.
+- Generated worker briefs require an exact command before shared build host access and leave remote cleanup to the Nexus beyond what that command does itself. Local cleanup stays in the lane.
+- Added `[heavy] lane_remote = "allow" | "refuse"` with a project override that follows the lane's own project, exported to lanes as `MULTIVERSE_PROJECT`, rather than its cwd. The default allows remote lane runs with one stderr warning naming the task; refusal stops before queueing or SSH. This is an accident guard, not a security boundary.
+- Prompts: the seven roles that file findings now run `backlog list` first and
+  annotate a card with the same root cause, or the card their lane is on,
+  instead of filing another. Otherwise they file one card per root cause, and
+  write "not reproduced" when they only read it. A severe or urgent finding
+  still gets its own card.
+- Prompts: the Nexus is told when to pass `--covers-card` and when to leave it
+  off. The prompt no longer says a merge closes any card the brief names.
+- Dispatch: a merge with `--covers-card` no longer closes a card that gained a
+  note after the lane was linked. The card is annotated with the merge and
+  that note, unlinked, and left open. Notes from the lane and from the Nexus
+  count too, because the log signs both with the project name.
+- CLI: `backlog add` fills a missing `--source` from `MULTIVERSE_TASK_ID`, and
+  prints the open count and up to three similar open cards on stderr. This is
+  a hint only: the card is always added, and stdout and the exit code are
+  unchanged.
+- Board: BLOCKED holds only what waits for the human's own answer: asked cards
+  without an answer that counts, and live panes at a prompt that agents may
+  not answer. Work that waits for its Nexus (a new `blocked` outcome, a dirty
+  or unreadable `done` lane, a gone pane, an unrecognized status) comes first
+  in IN PROGRESS, as "its Nexus has to look" with the reason.
+- Board: an acknowledged `blocked` outcome without a live pane has no card any
+  more. One line per project counts them, `N acknowledged outcomes`, and the
+  new read-only `multiverse tasks PROJECT --acknowledged` lists them. A task
+  that is blocked again after the acknowledgement gets its card back.
+- `status --json`: `projects[].lanes` gained `needs_nexus` and `acknowledged`.
+  `lanes.blocked` now counts only lanes at a prompt, as the board does.
+  `schema_version` stays 1.
+
+### Removed
+
+- CI: removed the `private-names` job. CI has no deny list, so the job always
+  passed. The check still runs in the pre-push hook and `scripts/ci/gate.sh`.
+
+### Fixed
+
+- Council: `council --yes` reads the project halt again immediately before it
+  starts each seat's agent. A halt set while seats are starting now stops the
+  seats not yet started, even when their panes are already open, and closes
+  those unused panes.
+- Dispatch: a lane that wrote `done`, `blocked` or `failed` but is still
+  working, or is `done` with uncommitted changes, now keeps its place under
+  its project's own-queue `max_lanes` and its `seat_caps`. Before, it stopped
+  counting at once, so dispatch, the queue drain or a council could start a
+  lane past the limit. `workers` and `status` show the same count. An own-queue
+  project's `max_slots` now counts these lanes too.
+- Dispatch: a lane that comes up just after its start check runs out of time is
+  no longer recorded failed-to-start. The pane gets one more bounded look, and
+  an agent that is ready is recorded as a normal start. A pane that is still
+  not up fails as before, with the same evidence file and message, and so does
+  a brief that could not be submitted.
+- Dispatch, `tasks` and `sweep`: a lane recorded failed-to-start whose own agent
+  is alive in its pane and on its brief is now adopted. It is recorded as
+  started, so it counts against the fleet cap again and its result is read
+  normally. The pane's agent name and label, and the launch id in the task
+  directory, must all match the run.
+- Config: a retired role key in one project's `.multiverse/roster.toml` now
+  blocks only that project instead of refusing the whole fleet config.
+  `check` names the project and exits 3, `dispatch` and `council` refuse it
+  with exit 3, and `board` shows it above the board. Other projects keep
+  working. Any other roster error still refuses the whole config.
+- Dispatch: when Herdr gives no usable agent listing at final admission, every
+  lane with no recorded outcome keeps its place under its project's
+  `max_lanes`, `seat_caps` and `max_slots`. Before, a lane that had written
+  `done`, `blocked` or `failed` stopped counting there, so dispatch could start
+  a lane past the limit. `multiverse tasks <project> --reconcile` still frees
+  such a lane while Herdr is down.
+- Council: `council --yes` no longer holds the fleet lock while its agents
+  start, which can take minutes per seat. It reserves every seat and opens
+  every pane under one lock, then starts the agents, so other dispatches and
+  queue drains no longer time out waiting for the lock.
+- Dispatch: a failed-to-start pane that shows a vendor dialog waiting for a
+  human (a usage-limit, login, trust or permission prompt), or whose agent is
+  blocked, is no longer closed. The output names the dialog, and
+  `tasks --reclaimable` lists the pane as `needs a human: <dialog>`, which
+  `--yes` keeps. Dead launch panes are still closed.
+- `scripts/check-private-names.sh`: when `MV_PRIVATE_NAMES` is set but the file
+  is missing or has no entries, the check now exits 2, so the pre-push hook
+  refuses the push. It used to print a notice and pass. An unset variable
+  still skips.
+- CLI: `doctor` reports a project blocked by a retired roster key and
+  exits 1. `start` and `up` warn, skip that project's Nexus, and still
+  start the rest of the requested set. Other roster errors still refuse
+  the whole fleet config.
+- Redaction no longer treats the first letter of a `--long-option` name as a
+  single-letter flag, so ordinary values such as `--sort-key=name` and
+  `--cache-key=v1` stay visible.
+- Board: show an open AskUserQuestion picker, including approval-worded
+  questions, as BLOCKED for dispatched tasks when Herdr reports idle or
+  done. Mark idle/done Nexus panes with visible dialogs or menus as parked
+  in NEXUS LAST PASS, including sessions without dispatch history. The
+  board adds a visible read for each such Nexus; `status` keeps using the
+  agent listing alone.
+- Council admission keeps unrecorded terminal lanes under project lane, seat
+  and slot limits when Herdr's listing fails or is unusable. A usable listing
+  or a recorded outcome releases a settled lane.
+- Re-convening the same council checks earlier seat runs before reserving any
+  new seat. A live original refuses the retry; a dead original's pane must be
+  confirmed gone before a retry starts, with its reason recorded in history.
+- Council seat refusals name their actual causes instead of always blaming
+  routing outside the configured chain.
+- Dispatch: `dispatch.lock` no longer covers lane preparation. A dispatch
+  creates its worktree, brief and lane trust entry first, and holds the lock
+  only to recount admission, record itself and open its pane. If it is refused,
+  the worktree, branch, task directory and trust entry are removed again.
+  `--into`, queue drains and councils still prepare under the lock.
+- Dispatch: waiters now get `dispatch.lock` in the order they asked for it. The
+  30-second limit is unchanged.
+- Dispatch: holding `dispatch.lock` for more than 10 seconds prints a warning
+  that says how long each phase took.
+- Tests: the account grant-reservation test and the signed-gate tests no
+  longer fail when the host's wall clock steps back during a run.
+- Correct the publishing checklist's cargo-deny CI installation instructions
+  to describe the SHA-256-pinned prebuilt archive and coordinated version
+  and checksum updates.
+- Dispatch queue: a later-round `-N` retry of an original this drain already
+  launched runs `settle_retry_originals` again. A live failed-to-start
+  original is adopted and the retry is refused instead of starting beside it.
+  Same-round siblings of a still-reserved original still skip that close.
+- Dispatch queue: a drain no longer treats a `-N` ticket as a failover of an
+  original it reserved in the same drain, so two queued tickets of the same
+  prompt share one workspace and a status-file-gated reconcile still wakes
+  once.
+- Breaker: a stale primary quota window no longer hides a fresh exhausted
+  weekly window when renewing an elapsed fence or classifying a Codex trip.
+- CLI: a queued remote `heavy run` now re-reads `[heavy] remote_slots` on
+  each admission poll, so slots added by raising the setting are used
+  instead of sitting idle until the waiter times out.
+- Dispatch: a second dispatch into a lane whose task directory already
+  exists no longer removes that directory. The tentative-lane discard only
+  tears down a worktree this prepare created.
+- Refuse legacy config fallback when both `~/.config/multiverse/config.toml`
+  and the default Herdr plugin config directory exist, naming both paths.
+  Dispatch and council now supply `HERDR_PLUGIN_CONFIG_DIR` and
+  `HERDR_PLUGIN_STATE_DIR` from resolved fleet paths on both launch routes.
+- Sweep: a partial merge (linked card, no `--covers-card`) annotates the
+  card with the lane's landed tip, clears the finished `task=`, and leaves
+  it open so grant can select it for the next lane. A later commit on
+  `main` no longer appends a second annotation.
+- Grant: `--card` (and top-READY) notice text includes `--covers-card`, so
+  following the recipe closes the card at merge.
+- CLI: a remote `heavy run` load probe no longer overruns `--wait` or
+  `--no-wait`. Each SSH read is bounded by the time left in the queue wait, and
+  is skipped once that budget is zero, so a stalled host cannot make `--no-wait`
+  sit for five seconds. `heavy suite` now applies `[heavy] remote_max_load` the
+  same way as `heavy run --pool remote`.
+- CLI: a remote `heavy run` no longer loses its place in the queue because the
+  build host is overloaded. With the new `[heavy] remote_max_load` (a positive
+  whole number such as `48`; unset/`off` by default), a run whose turn it is
+  reads the build host's 5-minute load over a short `ssh` command before it
+  takes the slot. Above the limit, or when the load cannot be read, it stays at
+  the head of the queue without a slot and reads again every 15 seconds until
+  the load drops or `--wait` expires. Set the limit no higher than the one your
+  build script's own preflight uses.
+- CLI: `pickers --focus` now runs `herdr agent focus <pane_id>`. Real
+  Herdr's `pane focus` is directional (`--direction left|right|up|down`)
+  and takes no positional pane id, so the previous argv would fail on
+  every selection. Also dropped an unused `project_for_path` import in
+  `pickers` and an orphaned `PICKER_FOOTER_MARKERS` doc comment in
+  `sweep` that would fail `clippy -D warnings`.
+- Breaker: an elapsed automatic fence persists the latest fresh exhausted
+  quota window's reset, so the fence outlasts stale gauge readings and a
+  secondary-window fence recovers only when its own window recovers.
+- Config: a retired role key in a project's `.multiverse/roster.toml` no
+  longer hides other errors in that file. An unknown table or role, an
+  empty chain, or an unknown account still refuses the whole fleet config;
+  only a retired key by itself blocks that project.
+- CLI: rustdoc for drain retry settlement links
+  `RealDispatchStore::settle_retry_originals`, so `cargo doc -D warnings`
+  resolves the method.
+- CLI: the pickers pane maps a numbered choice to the pane id from the
+  list it just printed, so `--focus` cannot jump to a different pane if
+  the live picker set changes while the prompt is open.
+- Dispatch: `--wait-for-seat` keeps waiting when any allowed seat is at
+  its open-agent cap or a quota ceiling, even if other seats in the chain
+  are excluded or otherwise ineligible. It still gives up at once when no
+  allowed seat can free, and `on_exhausted = "warn"` still disables the
+  wait — the same seats the dispatch queue would wait for.
+- Breaker: a Codex `codex_usage_limit_reached` trip takes its kind from
+  the gauge (weekly when that window reads 0%), so a healthy 5-hour
+  window cannot close a fence whose weekly quota is spent. A fresh 0%
+  reading on any window also refuses to reopen.
+- `scripts/release/install-local.sh` refuses to prune an old install whose
+  `checkout` is a symlink to a folder outside that install. It could remove
+  the folder that held every install, the new one included.
+- `check` quotes the paths in the cleanup command it prints for stale `tmp.*`
+  copies, and the command no longer matches the temp folder itself.
+- `conformance/history/collect.sh` refuses a project path ending in `..`, which
+  cleared a `multiverse-state` folder beside the corpus.
+- Closing or annotating a backlog card for a pruned lane cites the commit that
+  proved the landing: the recorded merged tip, the lane's merge, or the commit
+  with its `Task:` line. It could cite the `HEAD` of the day, an unrelated
+  later commit. When no commit is known, the card says `unknown commit`.
+- The board no longer says `done but lane has uncommitted changes` for a lane
+  git could not read. It says `done but git could not read the lane` and to
+  check it for uncommitted work before pruning.
+- Docs: the quota recovery link in `docs/cheat-sheet.md` goes to the section
+  that covers it.
+- CLI: `new` and the `sweep --tick` quota resume no longer launch a project
+  blocked by a retired roster key. Both print the refusal and the migrate
+  command. `new` exits 3; a quota-parked project stays parked and can resume
+  on a later tick after the migration.
+- An automatic prompt is no longer typed into, or submitted with, a line someone
+  has half typed in an agent's input box. Heartbeats, nudges, grant notices, wrap
+  prompts, re-seeds, first briefs and seeds now look at the input box right
+  before the send, for idle and working agents. If it holds text, nothing is sent
+  and the reason is printed; sweeps and ticks try again on the next pass, and no
+  once-only nudge or grant notice attempt is used up. Repeating prompts are also
+  held back when the input box is not recognised. Grey suggestions do not count
+  as text. This needs a Herdr whose `pane read` accepts `--ansi`. A pane whose
+  first brief was held back this way is left open, and no later clean-up closes
+  it while the text is still there.
+- `sweep` no longer presses Enter on text in a lane's input box that is not one
+  of its own prompts. It only reports it as `unsubmitted composer: <id>`.
+- Backlog: a card that was closed, reopened and asked again needs a new answer,
+  even if the question reads the same. The board, `backlog list`, dispatch and
+  the local page now agree on this, for answers from `backlog answer` as well.
+  `backlog answer` records the same words again for such a card.
+- CLI: a question or an option that holds one of the phrases that mark the hub's
+  own messages, `HUMAN (verbatim, via hub)` or `ANSWERED ON THE LOCAL PAGE`,
+  cannot be answered on the page of `multiverse web`. If such an option was
+  recorded before, the answer does not count and `pickers --pass-on` sends
+  nothing. Reseed running Nexuses to pick up the sentence that explains this.
+- CLI: after a click on the page of `multiverse web`, the card's state no longer
+  says that it waits for you while the card stays in its place.
+- Dispatch queue: a drain creates a writer ticket's worktree before it takes
+  the fleet's `dispatch.lock`, as a live dispatch does, so a slow checkout no
+  longer holds up every other dispatch. A ticket that is then refused or
+  cancelled leaves no worktree, branch or trust entry. One drain at a time
+  prepares a lane; another ends with `queue: nothing started (...)`.
+- `dispatch --into` gives its `git worktree list` 30 seconds instead of 15
+  minutes while it holds `dispatch.lock`, and is refused when that runs out.
+- CLI: a registered suite queued by `heavy suite-serve` now re-reads
+  `[heavy] remote_slots` on each admission poll, as `heavy run` does, so
+  slots added by raising the setting are used instead of sitting idle until
+  the suite times out.
+- A `-N` retry, and a `council` convened again, no longer hold the fleet's
+  `dispatch.lock` for up to 15 minutes on one stuck `git`. Each check of the
+  earlier run's lane for uncommitted changes or unrescued output now gets 30
+  seconds per `git` call. One that runs out refuses the retry, names the lane
+  and closes nothing.
+- `worktrees` says a lane's `state could not be read`, and that it holds work,
+  when its `git status` fails or times out. It used to say `clean`.
+- `stop` and the lifecycle commands name the lane when a `git` call in their
+  unrescued-output check times out, and keep the project open.
+- `notify` says `sent` only when ntfy answered 2xx with a message id, and prints
+  that id, its time and the HTTP status. Each accepted send is kept in
+  `notify-sent.jsonl` in the state folder (newest 200, never the topic, token
+  or body). A 2xx without a readable id prints `accepted, no id` and is not
+  queued, so it cannot arrive twice.
+- `notify` names why an alert was queued: daily or rate limit, refused, server
+  error, timeout, no network, or no `curl`. It used to say `ntfy unreachable`
+  for all of them. An HTTP redirect no longer counts as sent.
+- `sweep --tick` now sends queued alerts, at most five per tick, under the same
+  hourly cap and with one summary for those older than 24 hours. Before, they
+  waited until someone ran `notify --flush`. Both stop at the first failure
+  that the next alert would meet too.
+- New read-only `notify --check` lists the messages ntfy holds for the topic
+  and the number left today.
+- `notify` without `--config` or `MULTIVERSE_CONFIG` no longer uses the old
+  `~/.config/multiverse` folder, with its own topic, caps and queue, after its
+  `config.toml` is gone. If the Herdr plugin config folder exists, it uses the
+  plugin's config and state folders and says so.
+- `dispatch --wait` says so when a writer lane's `git status` or commit lookup
+  fails or times out, and no longer offers the command that discards the lane.
+  It used to report such a lane as a clean one.
+- `worktrees` says a lane's `ignored files could not be read`, and that it
+  holds work, when its `git ls-files` fails or times out. It used to say `holds
+  nothing`. `worktrees --prune` keeps a lane whose ignored files it cannot list
+  just before removing it.
+- `sweep` and `tasks --reconcile` no longer record `done` for a lane whose
+  `git status` failed, and `tasks --close-stranded` no longer records a lane
+  as `abandoned-empty-lane`, or as holding uncommitted work, when its `git
+  status` failed or timed out. Each leaves the task unrecorded and says the
+  lane could not be read, so a later pass can record it. A lane whose
+  directory is gone is recorded as before.
+- The board says so when it could not read a `done` lane's `git status`, and
+  the board and `status` count that lane as blocked. It used to look like a
+  clean one.
+- `dispatch --wait` no longer offers a plain `git merge` when it could not
+  check the lane for committed `.multiverse/` files. It says the check was not
+  made and prints the command to make it. `worktrees` no longer says a lane
+  `holds nothing` when its commits could not be read.
+- `tasks --close-stranded` leaves a lane unrecorded as `lane-unreadable`
+  when its branch, base ref, commit count, or landing history cannot be read.
+  Each lookup has a deadline, reports its failure and a retry path, and
+  lets the pass continue for other lanes. Merge evidence and automatic
+  superseding also wait for readable history instead of guessing an outcome.
+- Backlog: a page answer recorded after a lane was linked keeps the card
+  `asked` when that lane merges, including with `--covers-card`. The finished
+  task link is cleared and the recorded choice stays on the card.
+- Activity asks alert the phone only when addressed to the hub, through the
+  shared notification sender with caps, sender deduplication, redaction and
+  offline queueing. Notices identify the sender and hub mail without the
+  question body; warnings and held or queued outcomes leave ask delivery intact.
+- Automatic prompts also reach a Codex agent whose footer has several lines,
+  such as one with the end of the task title. When that footer cannot be told
+  from the end of a draft, repeating prompts are held back and Enter is never
+  pressed.
+- Phone alerts that waited in the queue for more than 24 hours no longer reach
+  the phone, not even as a summary. The next `notify --flush` or `sweep --tick`
+  takes them out of the queue together, records each as `expired` in
+  `notify-sent.jsonl`, and sends the hub one mail with their number, the oldest
+  and newest time and the sending projects. If the record or the mail cannot be
+  written they stay queued. An alert whose time cannot be read is now sent
+  instead of being treated as old.
+- `notify` no longer loses an alert when both the old
+  `~/.config/multiverse/config.toml` and the Herdr plugin's config directory
+  exist. Sending, `--flush` and `--check` all use the plugin's folders then, or
+  the old folder while the plugin's has no `config.toml`.
+- An alert that finds no usable ntfy topic is named and queued everywhere.
+  `activity send --ask` to the hub used to drop it without a word, and `sweep`
+  queued its own alerts without saying why they were not sent.
+
+### Security
+
+- `scripts/github-direct/install.sh` refuses a repository-local
+  `core.hooksPath` that points outside the repository, also through a symlink
+  or `..`. `scripts/hooks/install.sh` refuses one in the worktree's own config,
+  which would override the path it sets. Pass `--allow-outside-hooks-path` to
+  either script to allow it on purpose.
+- Redaction now masks credential option values in JSON argv arrays and after
+  shell continuations, lowercase credential keys after single-letter flags,
+  punctuation-led quoted values, and quoted credential keys following an
+  unclosed escaped value.
+- Dispatch: `[projects.<name>] reader_sandbox = true` runs Critic and Scout
+  lanes under macOS `sandbox-exec`, so a shell write to a computed path can no
+  longer change the project. Only `.multiverse/`, the seat's own state and temp
+  directories stay writable. Off by default. When it is on, a launch that
+  cannot be sandboxed is refused, which includes Codex seats, projects on a
+  case-sensitive volume and other systems.
+- Dispatch now gives lanes a mode `0555` Herdr forwarding wrapper in fleet
+  state instead of the installed binary's path in `HERDR_BIN_PATH`. Both
+  launch routes and shell startup hooks preserve the proxy path, so an
+  accidental test-stub redirect fails with a permission error.
+- GitHub-direct hooks: `scripts/github-direct/install.sh` now resolves
+  symlinks and checks every worktree of the repository before it installs
+  into `core.hooksPath`. A tracked hooks directory reached through a symlink,
+  or from another worktree, is refused with exit 2 instead of receiving the
+  hook.
+- Builder and Scout prompts now prohibit modifying the inherited Herdr binary
+  or creating replacement binaries outside the lane's own `target/` directory,
+  and require creating a new fake before exporting its path for a single run.
+
 ## [0.1.85] - 2026-12-26
 
 ### Added
