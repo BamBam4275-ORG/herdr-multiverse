@@ -83,7 +83,7 @@ pub enum LockError {
 }
 
 thread_local! {
-    static HELD_LOCKS: RefCell<Vec<platform::LockKey>> = RefCell::new(Vec::new());
+    static HELD_LOCKS: RefCell<Vec<platform::LockKey>> = const { RefCell::new(Vec::new()) };
     /// The phases of each hold [`time_hold`] is timing on this thread.
     static HOLD_TIMERS: RefCell<HashMap<PathBuf, HoldTimer>> = RefCell::new(HashMap::new());
 }
