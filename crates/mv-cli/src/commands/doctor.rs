@@ -1033,10 +1033,6 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         issues += 1;
     }
 
-    if cfg!(windows) {
-        lines.push("- sweep timer: not supported on Windows yet".to_string());
-    }
-
     let footer = if issues == 0 {
         "All checks passed.".to_string()
     } else {

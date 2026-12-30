@@ -8,17 +8,24 @@
 //! `commands::timer`'s own unit tests — never here.
 //!
 //! Run with `cargo test -p mv-cli --test timer_dry_run --locked`.
-
-// Unix only: the timer files belong to launchd and systemd.
-#![cfg(unix)]
+//!
+//! On Windows even `--dry-run` and `refresh` ask Task Scheduler what it has
+//! under the task's name, and no test of this crate may reach it. So all but
+//! one test here are for launchd and systemd only; the task's files and
+//! commands are covered in `commands::timer`'s unit tests.
 
 #[allow(dead_code)]
 mod support;
 
+#[cfg(unix)]
 use std::path::Path;
 
-use support::{assert_code, stderr, stdout, Sandbox};
+use support::{assert_code, Sandbox};
+#[cfg(unix)]
+use support::{stderr, stdout};
 
+// Unix only: Windows would ask the real Task Scheduler.
+#[cfg(unix)]
 #[test]
 fn dry_run_bakes_the_absolute_fleet_env_and_this_binary_and_writes_nothing() {
     let sandbox = Sandbox::new();
@@ -102,6 +109,8 @@ fn dry_run_bakes_the_absolute_fleet_env_and_this_binary_and_writes_nothing() {
 /// No LaunchAgent/systemd unit in the sandbox HOME: refresh is a no-op.
 /// Does not install a timer first — that path reaches `id`/`pgrep` through
 /// the real runner, and a live `sweep --tick` on the host would refuse it.
+// Unix only: Windows would ask the real Task Scheduler.
+#[cfg(unix)]
 #[test]
 fn refresh_with_no_timer_exits_0_and_writes_nothing() {
     let sandbox = Sandbox::new();
@@ -137,6 +146,7 @@ fn a_missing_config_is_needs_config_before_anything_else() {
 
 /// One job environment value out of a dry run's plist or unit, whichever
 /// this host would write (`None` for the crontab fallback).
+#[cfg(unix)]
 fn job_env(out: &str, key: &str) -> Option<String> {
     if let Some((_, rest)) = out.split_once(&format!("<key>{key}</key>\n\t\t<string>")) {
         return rest.split_once("</string>").map(|(v, _)| v.to_owned());
@@ -152,6 +162,8 @@ fn job_env(out: &str, key: &str) -> Option<String> {
 /// `SelfInvocation`'s no-canonicalize rule (canonicalize `current_exe`)
 /// and this fails on macOS. Linux's `/proc/self/exe` is already resolved
 /// by the kernel, so there only the `PATH` half is asserted.
+// Unix only: Windows would ask the real Task Scheduler.
+#[cfg(unix)]
 #[test]
 fn dry_run_through_a_symlink_writes_the_symlink_and_a_minimal_path() {
     let sandbox = Sandbox::new();
@@ -213,6 +225,8 @@ fn dry_run_through_a_symlink_writes_the_symlink_and_a_minimal_path() {
 
 /// `MULTIVERSE_INVOCATION` (the plugin wrapper's quoted script-derived
 /// binary) wins over the running binary's own path.
+// Unix only: Windows would ask the real Task Scheduler.
+#[cfg(unix)]
 #[test]
 fn dry_run_runs_multiverse_invocation_when_set() {
     let sandbox = Sandbox::new();

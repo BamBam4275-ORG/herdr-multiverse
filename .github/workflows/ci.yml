@@ -345,12 +345,12 @@ jobs:
       - run: cargo check -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine -p mv-board --locked --target x86_64-pc-windows-gnu --all-targets
       # mv-win is empty on Linux, so the clippy job never sees its unsafe code.
       - run: cargo clippy -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine -p mv-board --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
-      # Only the program of mv-cli and its one integration test for Windows: the
-      # others are Unix programs.
+      # The program of mv-cli and the integration tests that have something to run
+      # on Windows. The last step of windows-core runs the same ones.
       # The test profile adds the unit tests.
       - run: cargo check -p mv-cli --locked --target x86_64-pc-windows-gnu --bins
       - run: cargo clippy -p mv-cli --locked --target x86_64-pc-windows-gnu --bins -- -D warnings
-      - run: cargo clippy -p mv-cli --locked --target x86_64-pc-windows-gnu --bins --test lane_run --profile test --all-features -- -D warnings
+      - run: cargo clippy -p mv-cli --locked --target x86_64-pc-windows-gnu --bins --test check_doctor_usage_providers --test command_exit_codes --test doctor --test input_and_source --test lane_run --test new_path_spelling --test plugin_config_fallback --test projects_rename --test prune_regenerable --test setup_and_records --test status_feed --test timer_dry_run --profile test --all-features -- -D warnings
 
   windows-core:
     name: mv-core, mv-config, mv-herdr, mv-state, mv-engine, mv-board and mv-cli Windows MSVC tests
@@ -378,9 +378,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine -p mv-board --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
       # One test makes, reads and deletes a task of a random name.
-      - run: cargo test -p mv-cli --bins --test lane_run --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
+      - run: cargo test -p mv-cli --bins --test check_doctor_usage_providers --test command_exit_codes --test doctor --test input_and_source --test lane_run --test new_path_spelling --test plugin_config_fallback --test projects_rename --test prune_regenerable --test setup_and_records --test status_feed --test timer_dry_run --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
         env:
           MULTIVERSE_TEST_TASK_SCHEDULER: "1"
+          # The tests build fake-herdr: into the same folder, not once more.
+          CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
 
   # GitHub cancels a hosted job left about 15 minutes without a runner
   # (seen on macos-latest). This hook runs after every run (about 10 s);

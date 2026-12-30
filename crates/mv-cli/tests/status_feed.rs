@@ -8,22 +8,27 @@
 //! Every run uses an isolated fake Herdr (`HERDR_BIN_PATH`), a temporary
 //! config/state/HOME, and an environment cleared of pane, socket and auth
 //! variables — never the real fleet.
-
-// Unix only: its fake programs are shell scripts.
-#![cfg(unix)]
+//!
+//! What needs a held `heavy` slot, a vendor's own program, a sweep, file
+//! modes or a time budget runs on Unix only, and says so.
 
 #[allow(dead_code)]
 mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::SystemTime;
 
 use serde_json::Value;
-use support::{assert_code, stderr, stdout};
+#[cfg(unix)]
+use support::stderr;
+use support::{assert_code, stdout};
 use time::{Duration, OffsetDateTime};
 
 const CANARY_TOKEN: &str = "sk-ant-api03-CANARYTOKENq7w8e9r0t1y2u3i4o5p6a7s8d9f0g1h2j3k4l5";
@@ -66,6 +71,7 @@ fn stamp(instant: OffsetDateTime) -> String {
     )
 }
 
+#[cfg(unix)]
 fn write_executable(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -75,8 +81,8 @@ fn write_executable(path: &Path, body: &str) {
 /// worker, an owed reply, a P1 card, a full cycle) and `beta` (quota
 /// parked, unread mail), plus `extra_projects` quiet ones for timing.
 fn fleet(extra_projects: usize) -> Fleet {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let temp = mv_core::test_support::private_tempdir();
+    let root = temp.path().to_owned();
     let canary = root.join(CANARY_DIR);
     for dir in ["home", "state", "config", "tmp", "outside"] {
         fs::create_dir_all(root.join(dir)).unwrap();
@@ -156,7 +162,7 @@ config_dir = "<<PLACEHOLDER: path>>"
 pool = "codex:d"
 short = "spd"
 available = false
-unavailable_reason = "CANARY-UNAVAILABLE-REASON at {canary}/reason"
+unavailable_reason = 'CANARY-UNAVAILABLE-REASON at {canary}/reason'
 
 {projects_toml}[roles.scout]
 write_scope = "none"
@@ -365,20 +371,30 @@ beta = ["alpha"]
     let panes_dir = root.join("outside/panes");
     fs::create_dir_all(&panes_dir).unwrap();
     let calls_file = root.join("outside/herdr-calls.log");
-    let herdr = root.join("outside/fake-herdr");
-    write_executable(
-        &herdr,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MV_TEST_HERDR_CALLS\"\n\
-         if [ \"$1\" = agent ] && [ \"$2\" = list ]; then\n\
-           if [ -n \"${MV_TEST_HERDR_DOWN:-}\" ]; then echo 'herdr: socket unavailable' >&2; exit 1; fi\n\
-           cat \"$MV_TEST_AGENTS_FILE\"\n  exit 0\nfi\n\
-         if [ \"$1\" = pane ] && [ \"$2\" = read ]; then\n\
-           pane=\"$3\"\n\
-           key=$(printf '%s' \"$pane\" | tr ':' '_')\n\
-           if [ -f \"$MV_TEST_PANES_DIR/$key.fail\" ]; then echo 'pane read failed' >&2; exit 1; fi\n\
-           if [ -f \"$MV_TEST_PANES_DIR/$key.txt\" ]; then cat \"$MV_TEST_PANES_DIR/$key.txt\"; exit 0; fi\n\
-           printf '%s\\n' 'CANARY-PANE-TEXT'\n  exit 0\nfi\n\
-         exit 1\n",
+    // The Herdr of these tests: the agents of a file, and for each pane its
+    // text, a failure, or a canary that nothing may print.
+    let mut rules = vec![
+        serde_json::json!({"args": ["agent", "list", "..."], "if_env": "MV_TEST_HERDR_DOWN",
+            "stderr": "herdr: socket unavailable\n", "code": 1}),
+        serde_json::json!({"args": ["agent", "list", "..."], "stdout_file": agents_file}),
+    ];
+    for pane in 1..=6 {
+        let id = format!("w1:p{pane}");
+        let args = ["pane", "read", id.as_str(), "..."];
+        let fail = panes_dir.join(format!("w1_p{pane}.fail"));
+        let text = panes_dir.join(format!("w1_p{pane}.txt"));
+        rules.push(serde_json::json!({"args": args, "if_file": fail,
+            "stderr": "pane read failed\n", "code": 1}));
+        rules.push(serde_json::json!({"args": args, "if_file": text, "stdout_file": text}));
+    }
+    rules.push(serde_json::json!({"args": ["pane", "read", "..."],
+        "stdout": "CANARY-PANE-TEXT\n"}));
+    rules.push(serde_json::json!({"code": 1}));
+    let herdr = support::logging_stand_in(
+        &root.join("outside"),
+        "fake-herdr",
+        Some(&calls_file),
+        Value::from(rules),
     );
     Fleet {
         _temp: temp,
@@ -402,10 +418,14 @@ impl Fleet {
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
         }
+        support::keep_system_environment(&mut command);
         command
             .current_dir(self.root.join("outside"))
             .env("HOME", self.root.join("home"))
+            .env("USERPROFILE", self.root.join("home"))
             .env("TMPDIR", self.root.join("tmp"))
+            .env("TEMP", self.root.join("tmp"))
+            .env("TMP", self.root.join("tmp"))
             .env("XDG_CONFIG_HOME", self.root.join("home/.config"))
             .env("XDG_STATE_HOME", self.root.join("home/.local/state"))
             .env("HERDR_PLUGIN_CONFIG_DIR", self.root.join("config"))
@@ -414,9 +434,6 @@ impl Fleet {
             .env("MULTIVERSE_STATE_DIR", &self.state)
             .env("MULTIVERSE_ALLOW_TEMP_PROJECTS", "1")
             .env("HERDR_BIN_PATH", &self.herdr)
-            .env("MV_TEST_HERDR_CALLS", &self.calls_file)
-            .env("MV_TEST_AGENTS_FILE", &self.agents_file)
-            .env("MV_TEST_PANES_DIR", &self.panes_dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env(mv_state::worktrees::CWD_PROBE_OVERRIDE_ENV, "none")
             // Canary credentials in the environment.
@@ -852,11 +869,19 @@ fn unreachable_herdr_gives_null_not_zero_for_every_herdr_derived_field() {
     assert_eq!(project(&doc, "alpha")["p1_open"], 1);
 }
 
-type Tree = BTreeMap<PathBuf, (Option<Vec<u8>>, i64, i64, u32)>;
+type Tree = BTreeMap<PathBuf, (Option<Vec<u8>>, SystemTime, u32)>;
 
-/// Every file and directory under `root`: bytes (files only), mtime
-/// seconds and nanoseconds, and mode.
+/// Every file and directory under `root`: bytes (files only), mtime, and
+/// mode (0 on Windows, which has none).
 fn tree(root: &Path) -> Tree {
+    #[cfg(unix)]
+    fn mode(meta: &fs::Metadata) -> u32 {
+        meta.mode()
+    }
+    #[cfg(windows)]
+    fn mode(_: &fs::Metadata) -> u32 {
+        0
+    }
     fn walk(base: &Path, current: &Path, out: &mut Tree) {
         for entry in fs::read_dir(current).unwrap() {
             let path = entry.unwrap().path();
@@ -864,7 +889,7 @@ fn tree(root: &Path) -> Tree {
             let bytes = meta.is_file().then(|| fs::read(&path).unwrap());
             out.insert(
                 path.strip_prefix(base).unwrap().to_owned(),
-                (bytes, meta.mtime(), meta.mtime_nsec(), meta.mode()),
+                (bytes, meta.modified().unwrap(), mode(&meta)),
             );
             if meta.is_dir() {
                 walk(base, &path, out);
@@ -875,12 +900,13 @@ fn tree(root: &Path) -> Tree {
     let meta = fs::metadata(root).unwrap();
     out.insert(
         PathBuf::new(),
-        (None, meta.mtime(), meta.mtime_nsec(), meta.mode()),
+        (None, meta.modified().unwrap(), mode(&meta)),
     );
     walk(root, root, &mut out);
     out
 }
 
+// Unix only: a sweep asks the tools of the host, here shell scripts.
 /// Falsifier: the state dir, the config dir, HOME and every project tree
 /// are identical (tree, bytes, mtimes) after `status` runs, with Herdr up
 /// and with Herdr down — and `MULTIVERSE_GROK_BIN` is never spawned. The
@@ -888,6 +914,7 @@ fn tree(root: &Path) -> Tree {
 /// `sweep --tick` does spawn it (using the test-only grok probe timeout
 /// override so first exec of a newly written script does not race the 2s
 /// production deadline under host load, card `20261207-b-5f828f`).
+#[cfg(unix)]
 #[test]
 fn status_writes_nothing_and_never_spawns_grok() {
     const GROK_CONTROL_TIMEOUT_MS: &str = "20000";
@@ -979,11 +1006,13 @@ fn status_writes_nothing_and_never_spawns_grok() {
     );
 }
 
+// Unix only: a sweep asks the tools of the host, here shell scripts.
 /// Card `20261207-b-5f828f`: prove the test-only timeout override reaches
 /// `mv_engine::usage::run_grok_usage_command` inside the `multiverse` binary:
 /// a fake `grok` that sleeps past the 2s production deadline still runs to
 /// completion and records its gauge when `MULTIVERSE_TEST_GROK_TIMEOUT_MS`
 /// extends the budget.
+#[cfg(unix)]
 #[test]
 fn sweep_grok_probe_honours_test_timeout_override() {
     let fleet = fleet(0);
@@ -1077,6 +1106,7 @@ fn idle_heavy_slots() -> Value {
     }]})
 }
 
+#[cfg(unix)]
 fn heavy_meta(task: &str, label: &str) -> mv_state::heavy_store::TicketMeta {
     mv_state::heavy_store::TicketMeta {
         project: Some("alpha".into()),
@@ -1089,6 +1119,7 @@ fn heavy_meta(task: &str, label: &str) -> mv_state::heavy_store::TicketMeta {
 
 /// Lock `path` exclusively from this test process, as an outside holder
 /// would; the lock lasts until the returned file is dropped.
+#[cfg(unix)]
 fn hold_exclusive(path: &Path) -> fs::File {
     let file = fs::OpenOptions::new()
         .create(true)
@@ -1100,9 +1131,11 @@ fn hold_exclusive(path: &Path) -> fs::File {
     file
 }
 
+// Unix only: it holds the lock of a `heavy` slot, which Windows does not run yet.
 /// D4: a live holder and a waiter are reported in queue order with the
 /// same pool shape `heavy status --json` uses, with Herdr up or down, and
 /// reading them creates or changes nothing under `heavy/`.
+#[cfg(unix)]
 #[test]
 fn heavy_slots_report_the_live_holder_and_waiters_in_queue_order() {
     let fleet = fleet(0);
@@ -1155,8 +1188,10 @@ fn heavy_slots_report_the_live_holder_and_waiters_in_queue_order() {
     );
 }
 
+// Unix only: it holds the lock of a `heavy` slot, which Windows does not run yet.
 /// A slot held with no live ticket (a descendant that outlived its
 /// wrapper) is `orphaned`, not idle and not external.
+#[cfg(unix)]
 #[test]
 fn heavy_slots_report_an_orphaned_slot() {
     let fleet = fleet(0);
@@ -1179,10 +1214,12 @@ fn heavy_slots_report_an_orphaned_slot() {
     );
 }
 
+// Unix only: it holds the lock of a `heavy` slot, which Windows does not run yet.
 /// An orphaned slot is attributed from its holder record: the last
 /// admission's identity and recorded `pgid`, with no pid, cwd or path. A
 /// record written before attribution existed (only `request_id` and
 /// `admitted_at`) still reads, with every other field `null`.
+#[cfg(unix)]
 #[test]
 fn heavy_slots_attribute_an_orphan_from_its_holder_record() {
     let fleet = fleet(0);
@@ -1233,11 +1270,14 @@ fn heavy_slots_attribute_an_orphan_from_its_holder_record() {
 ///
 /// The live-holder case (`heavy_slots_report_the_live_holder_and_waiters_in_queue_order`)
 /// is skipped: its `since` / `age_s` values move with the clock.
+#[cfg(unix)]
 const HEAVY_SLOTS_IDLE_JSON: &str = r#""heavy_slots":{"pools":[{"pool":"local","capacity":1,"held":0,"orphaned":false,"external":false,"holders":[],"waiting":[],"orphans":[]}]}"#;
+#[cfg(unix)]
 const HEAVY_SLOTS_ORPHANED_JSON: &str = r#""heavy_slots":{"pools":[{"pool":"local","capacity":1,"held":1,"orphaned":true,"external":false,"holders":[],"waiting":[],"orphans":[{"slot":0,"request_id":null,"project":null,"task":null,"role":null,"label":null,"since":null,"age_s":null,"pgid":null,"pgid_alive":null}]}]}"#;
 
 /// Slice `"heavy_slots":{...}` out of compact `status --json` stdout by
 /// counting braces outside strings. Never re-serialize parsed JSON.
+#[cfg(unix)]
 fn heavy_slots_member(stdout: &str) -> &str {
     const KEY: &str = "\"heavy_slots\":";
     let start = stdout
@@ -1280,9 +1320,11 @@ fn heavy_slots_member(stdout: &str) -> &str {
     panic!("unbalanced heavy_slots object: {stdout}");
 }
 
+// Unix only: it holds the lock of a `heavy` slot, which Windows does not run yet.
 /// Byte-exact pin of `fleet.heavy_slots` as `status --json` prints it:
 /// idle (no `heavy/` directory) with Herdr up or down, and an orphaned
 /// slot whose holders stay empty so the bytes do not move with time.
+#[cfg(unix)]
 #[test]
 fn heavy_slots_json_bytes_match_the_golden() {
     let fleet = fleet(0);
@@ -1305,10 +1347,12 @@ fn heavy_slots_json_bytes_match_the_golden() {
     );
 }
 
+// Unix only: it holds the lock of a `heavy` slot, which Windows does not run yet.
 /// Critic note N2: an outside holder of `[heavy] host_lock` (a manual
 /// `flock` user or another state dir) is reported `external`, never
 /// `orphaned`. A configured `build_host` adds a `remote` pool whose alias
 /// never appears in the feed.
+#[cfg(unix)]
 #[test]
 fn heavy_slots_report_an_external_host_lock_holder_not_an_orphan() {
     let fleet = fleet(0);
@@ -1428,10 +1472,14 @@ fn status_emits_no_canary_secret_path_host_or_content() {
             {
                 assert!(!haystack.contains(needle), "{needle} leaked: {haystack}");
             }
-            assert!(
-                !haystack.contains(fleet.root.to_str().unwrap()),
-                "an absolute sandbox path leaked: {haystack}"
-            );
+            // As it is, and as JSON writes a Windows path.
+            let root = fleet.root.to_str().unwrap();
+            for root in [root.to_owned(), root.replace('\\', "\\\\")] {
+                assert!(
+                    !haystack.contains(&root),
+                    "an absolute sandbox path leaked: {haystack}"
+                );
+            }
             assert!(!haystack.contains("://"), "a URL leaked: {haystack}");
         }
         // No path of any kind: nothing the feed emits contains a '/'.
@@ -1441,6 +1489,7 @@ fn status_emits_no_canary_secret_path_host_or_content() {
     }
 }
 
+// Unix only: the budget is measured there.
 /// Falsifier: p95 stays under budget on 32 fixture projects.
 ///
 /// Card `20261206-b-a039fb`: on a heavily loaded host, a single 20-run batch
@@ -1449,6 +1498,7 @@ fn status_emits_no_canary_secret_path_host_or_content() {
 /// passing batch) and scale the budget from an interleaved `multiverse
 /// --version` calibration clamped to `[BASE_BUDGET, MAX_BUDGET]`, so load
 /// spikes do not flake while genuine slowdowns in `status --json` still fail.
+#[cfg(unix)]
 #[test]
 fn status_p95_stays_under_budget_on_many_projects() {
     const PROJECTS: usize = 30;
@@ -1763,8 +1813,10 @@ fn blocked_agent_with_failed_pane_read_still_emits_other_entry() {
     );
 }
 
+// Unix only: file mode and inode.
 /// Both output surfaces share one observation and one serialization, so no
 /// timestamp normalization or key reordering can hide a wire-format drift.
+#[cfg(unix)]
 #[test]
 fn status_write_matches_json_bytes_and_replaces_the_file_atomically() {
     let fleet = fleet(0);
@@ -1855,7 +1907,7 @@ fn status_write_refuses_a_status_directory_symlink_outside_state() {
     let fleet = fleet(0);
     let outside = fleet.root.join("escaped-snapshot");
     fs::create_dir(&outside).unwrap();
-    std::os::unix::fs::symlink(&outside, fleet.state.join("status")).unwrap();
+    mv_core::test_support::link_dir(&outside, &fleet.state.join("status"));
     let before = tree(&outside);
     let output = fleet
         .command()
@@ -1866,6 +1918,8 @@ fn status_write_refuses_a_status_directory_symlink_outside_state() {
     assert_eq!(tree(&outside), before);
 }
 
+// Unix only: a sweep asks the tools of the host, here shell scripts.
+#[cfg(unix)]
 #[test]
 fn sweep_tick_refreshes_snapshot_even_halted_but_previews_and_reads_do_not() {
     let fleet = fleet(0); // halted, so no vendor probe or heartbeat can run
@@ -1908,6 +1962,7 @@ fn sweep_tick_refreshes_snapshot_even_halted_but_previews_and_reads_do_not() {
     assert_eq!(doc["fleet"]["halt"]["halted"], true);
 }
 
+#[cfg(unix)]
 fn provider_sandbox_with_fakes(
     min_interval_s: u32,
 ) -> (
@@ -2087,12 +2142,14 @@ claude = "claude-test"
     )
 }
 
+#[cfg(unix)]
 fn call_count(path: &Path) -> usize {
     fs::read_to_string(path)
         .map(|text| text.lines().count())
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
 fn backdate_provider_attempts(state_dir: &Path, seconds_ago: i64) {
     let past = stamp(OffsetDateTime::now_utc() - Duration::seconds(seconds_ago));
     mv_state::gauge::with_locked(state_dir, |map| {
@@ -2105,10 +2162,12 @@ fn backdate_provider_attempts(state_dir: &Path, seconds_ago: i64) {
     .unwrap();
 }
 
+// Unix only: a provider, `curl` and `grok` are shell scripts here.
 /// Slice 5c falsifier: read paths (`accounts`, `accounts usage`,
 /// `accounts usage --json`, `board`, `board --read-only`, `status --json`,
 /// `workers`, `dispatch --dry-run`) must NEVER spawn a configured provider,
 /// `curl`, or `grok`, and must NEVER create or modify `gauge-state.json`.
+#[cfg(unix)]
 #[test]
 fn slice_5c_read_paths_never_spawn_providers_curl_or_grok_and_never_write_gauge_state() {
     let (sandbox, cmd_calls, _cmd_body, _cmd_fail, curl_calls, grok_calls, fake_grok, path) =
@@ -2207,10 +2266,12 @@ fn slice_5c_read_paths_never_spawn_providers_curl_or_grok_and_never_write_gauge_
     }
 }
 
+// Unix only: a provider, `curl` and `grok` are shell scripts here.
 /// `MULTIVERSE_READ_ONLY=1 status --write` (with or without `--json`) is
 /// refused before any configured provider, `curl`, or `grok` runs and before
 /// `gauge-state.json` or `status/status.json` is written; `status --json`
 /// alone stays allowed under the same marker.
+#[cfg(unix)]
 #[test]
 fn read_only_status_write_is_refused_before_any_provider_or_write() {
     let (sandbox, cmd_calls, _cmd_body, _cmd_fail, curl_calls, grok_calls, fake_grok, path) =
@@ -2270,6 +2331,7 @@ fn read_only_status_write_is_refused_before_any_provider_or_write() {
     assert!(!snapshot.exists());
 }
 
+// Unix only: a provider, `curl` and `grok` are shell scripts here.
 /// Slice 5c write-path refresh & reader convergence:
 /// - `status --write`, `sweep --tick`, and real `dispatch` seat selection each
 ///   refresh configured providers at most once per `min_interval_s`.
@@ -2277,6 +2339,7 @@ fn read_only_status_write_is_refused_before_any_provider_or_write() {
 ///   recording `last_error` without leaking credentials.
 /// - `accounts`, `accounts usage --json`, `board`, `status --json`, and
 ///   `dispatch` all agree on the exact same normalized percent for each seat.
+#[cfg(unix)]
 #[test]
 fn slice_5c_write_paths_refresh_once_per_min_interval_keep_old_on_failure_and_converge_readers() {
     let (sandbox, cmd_calls, cmd_body, cmd_fail, curl_calls, grok_calls, fake_grok, path) =

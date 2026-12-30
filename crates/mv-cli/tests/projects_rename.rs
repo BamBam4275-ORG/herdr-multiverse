@@ -1,12 +1,8 @@
-// Unix only: its tests set file modes.
-#![cfg(unix)]
-
 #[allow(dead_code)]
 mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::thread;
@@ -525,13 +521,27 @@ fn rename_preserves_all_history_open_cards_grants_directives_and_workspace() {
     }
 }
 
-/// Every file's bytes plus its permission bits, keyed by path.
-fn snapshot_tree_with_modes(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
+/// The permission bits of a file. Windows has none, so there it is whether the
+/// file is private, which is what rewriting it would change.
+fn rights(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+    #[cfg(windows)]
+    {
+        u32::from(mv_core::test_support::is_private(path))
+    }
+}
+
+/// Every file's bytes plus its [`rights`], keyed by path.
+fn snapshot_tree_with_rights(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
     snapshot_tree(root)
         .into_iter()
         .map(|(rel, bytes)| {
-            let mode = fs::metadata(root.join(&rel)).unwrap().permissions().mode() & 0o7777;
-            (rel, (bytes, mode))
+            let rights = rights(&root.join(&rel));
+            (rel, (bytes, rights))
         })
         .collect()
 }
@@ -544,31 +554,32 @@ fn dry_run_prints_plan_and_leaves_tree_byte_identical() {
     let hub_episodes = fx.hub.join(".multiverse/notify-state.json");
     fs::create_dir_all(hub_episodes.parent().unwrap()).unwrap();
     fs::write(&hub_episodes, "{\"picker_blocked|alpha|q\": not json").unwrap();
-    fs::set_permissions(&hub_episodes, fs::Permissions::from_mode(0o640)).unwrap();
+    // Not what a rewrite would leave. On Windows the new file is not private,
+    // which is the same there.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hub_episodes, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    #[cfg(windows)]
+    assert_eq!(rights(&hub_episodes), 0);
     let mtime_before = fs::metadata(&hub_episodes).unwrap().modified().unwrap();
-    let before = snapshot_tree_with_modes(&fx.sandbox.root);
+    let before = snapshot_tree_with_rights(&fx.sandbox.root);
 
     let moved_target = fx.sandbox.root.join("beta-moved");
-    let out = mv_in(
-        &fx.sandbox,
-        &fx.hub,
-        &[
-            "projects",
-            "rename",
-            "alpha",
-            "beta",
-            "--path",
-            moved_target.to_str().unwrap(),
-            "--dry-run",
-        ],
-    );
+    let mut args = vec!["projects", "rename", "alpha", "beta", "--dry-run"];
+    // Windows refuses `--path`, see `project_rename`.
+    if !cfg!(windows) {
+        args.extend(["--path", moved_target.to_str().unwrap()]);
+    }
+    let out = mv_in(&fx.sandbox, &fx.hub, &args);
     assert_code(&out, 0);
     let text = stdout(&out);
     assert!(
         text.contains("Dry run: would rename project alpha -> beta"),
         "{text}"
     );
-    assert!(text.contains("move repo:"), "{text}");
+    assert_eq!(text.contains("move repo:"), !cfg!(windows), "{text}");
     assert!(text.contains("move directive:"), "{text}");
     assert!(text.contains("herdr workspace rename:"), "{text}");
 
@@ -577,7 +588,7 @@ fn dry_run_prints_plan_and_leaves_tree_byte_identical() {
         "{text}"
     );
 
-    let after = snapshot_tree_with_modes(&fx.sandbox.root);
+    let after = snapshot_tree_with_rights(&fx.sandbox.root);
     assert_eq!(
         before, after,
         "--dry-run must leave every file name, byte, and mode identical"
@@ -588,8 +599,11 @@ fn dry_run_prints_plan_and_leaves_tree_byte_identical() {
     );
 }
 
+// Unix only: the failure comes from a folder without write permission.
+#[cfg(unix)]
 #[test]
 fn midway_failure_restores_every_file_byte_identically() {
+    use std::os::unix::fs::PermissionsExt;
     let fx = Fixture::new();
 
     // Seed notify-state.json so multiple state files are modified before the failure point.
@@ -714,6 +728,8 @@ fn running_lane_refuses_and_wait_succeeds_once_finished() {
     assert!(stdout(&waited).contains("Renamed project alpha -> beta"));
 }
 
+// Unix only: Windows refuses `--path`, see `project_rename`.
+#[cfg(unix)]
 #[test]
 fn rename_with_path_moves_repo_and_repairs_worktrees() {
     let fx = Fixture::new();

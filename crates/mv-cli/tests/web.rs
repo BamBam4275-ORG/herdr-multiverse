@@ -7,7 +7,7 @@
 //!
 //! Run with `cargo test -p mv-cli --test web --locked`.
 
-// Unix only: its fake programs are shell scripts.
+// Unix only: the server is stopped by SIGINT, and its fake opener is a shell script.
 #![cfg(unix)]
 
 #[allow(dead_code)]

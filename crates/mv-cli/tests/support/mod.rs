@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 #[cfg(unix)]
@@ -39,26 +38,63 @@ fn fake_binary() -> &'static Path {
             .output()
             .expect("build repository fake-herdr");
         assert_code(&output, 0);
-        // Python's standard JSON reader avoids adding a dev-dependency outside
-        // this lane's tests-only scope. Python is also required by the repo's
-        // plugin and conformance checks. No shell interpolation is involved.
-        let mut reader = Command::new("python3")
-            .args([
-                "-c",
-                "import json, sys\nartifacts = [json.loads(line) for line in sys.stdin]\nprint(next(a['executable'] for a in artifacts if a.get('reason') == 'compiler-artifact' and a.get('target', {}).get('name') == 'fake-herdr' and a.get('executable')))",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("read Cargo JSON artifacts with python3");
-        reader.stdin.take().unwrap().write_all(&output.stdout).unwrap();
-        let artifact = reader.wait_with_output().unwrap();
-        assert_code(&artifact, 0);
-        let path = PathBuf::from(stdout(&artifact).trim());
-        assert!(path.is_file(), "fake-herdr must exist; never use real Herdr");
+        let path = stdout(&output)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("Cargo's JSON"))
+            .filter(|message| {
+                message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == "fake-herdr"
+            })
+            .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+            .expect("Cargo names the fake-herdr it built");
+        assert!(
+            path.is_file(),
+            "fake-herdr must exist; never use real Herdr"
+        );
         path
     })
+}
+
+/// Puts a program called `name` into `folder`, which answers each call by
+/// `rules`: the `rules` key of `fake-herdr/rules.rs`, which says what a rule can
+/// hold. It is the repository's fake under another name, so it runs on every
+/// system, where a shell script would not. A second call with the same name
+/// changes the answers only.
+///
+/// `name` is never `herdr`: with `MV_TEST_FORBID_REAL_HERDR` set, Windows
+/// refuses that name in any folder.
+pub fn stand_in(folder: &Path, name: &str, rules: serde_json::Value) -> PathBuf {
+    logging_stand_in(folder, name, None, rules)
+}
+
+/// [`stand_in`] which also adds a line for each call to `log`: its arguments,
+/// with a space between them.
+pub fn logging_stand_in(
+    folder: &Path,
+    name: &str,
+    log: Option<&Path>,
+    rules: serde_json::Value,
+) -> PathBuf {
+    assert!(!name.contains('.'), "the answers are found by the name");
+    let program = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let mut answers = serde_json::json!({ "rules": rules });
+    if let Some(log) = log {
+        answers["log"] = serde_json::json!(log);
+    }
+    fs::write(
+        program.with_extension("runner.json"),
+        serde_json::to_vec(&answers).unwrap(),
+    )
+    .unwrap();
+    // Never written over: it can be a second name of the repository's fake.
+    if !program.exists() {
+        // No file is written on Unix, so none is "busy" there when it starts.
+        // Windows would not delete the second name of a program that runs.
+        if cfg!(windows) || fs::hard_link(fake_binary(), &program).is_err() {
+            fs::copy(fake_binary(), &program).unwrap();
+        }
+    }
+    program
 }
 
 // Card 20261219-b-08bc38: `env!("CARGO")` is the toolchain's own cargo, not
@@ -406,13 +442,8 @@ recipient = ["sandbox"]
             .env(mv_state::worktrees::CWD_PROBE_OVERRIDE_ENV, "none");
         // What a program needs to start at all, and the sandbox under the
         // names that Windows has for a home and a temporary folder.
-        #[cfg(windows)]
-        {
-            for name in ["SYSTEMROOT", "COMSPEC", "PATHEXT"] {
-                if let Some(value) = std::env::var_os(name) {
-                    command.env(name, value);
-                }
-            }
+        keep_system_environment(&mut command);
+        if cfg!(windows) {
             command
                 .env("USERPROFILE", self.root.join("home"))
                 .env("TEMP", self.root.join("tmp"))
@@ -632,6 +663,18 @@ recipient = ["sandbox"]
 impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// For a command with a cleared environment: gives it back what every program
+/// on Windows needs to start. Does nothing on Unix.
+pub fn keep_system_environment(command: &mut Command) {
+    if cfg!(windows) {
+        for name in ["SYSTEMROOT", "COMSPEC", "PATHEXT"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
     }
 }
 

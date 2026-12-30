@@ -781,6 +781,13 @@ fn run_with(
 
     writeln!(out).map_err(io_fail)?;
     write!(out, "{CHEAT_SHEET}").map_err(io_fail)?;
+    if cfg!(windows) {
+        writeln!(
+            out,
+            "On Windows `multiverse start`, `up` and `dispatch` are not supported yet."
+        )
+        .map_err(io_fail)?;
+    }
     Ok(())
 }
 
@@ -1281,7 +1288,8 @@ fn expand_home(answer: &str, home: &Path) -> String {
         .strip_prefix("~/")
         .or_else(|| answer.strip_prefix(r"~\").filter(|_| cfg!(windows)))
     {
-        home.join(rest).display().to_string()
+        let rest = mv_core::path::one_spelling(rest);
+        home.join(&*rest).display().to_string()
     } else {
         answer.to_owned()
     }
@@ -2661,6 +2669,11 @@ mod tests {
         assert_eq!(expand_home("~", &home), home.display().to_string());
         assert_eq!(expand_home("~user/x", &home), "~user/x");
         assert_eq!(expand_home("/abs", &home), "/abs");
+        // One kind of separator, also where the answer has the other.
+        assert_eq!(
+            expand_home("~/seats/one", &home),
+            home.join("seats").join("one").display().to_string()
+        );
     }
 
     // Card 94c293: a relative config_dir answer is asked again, keeping

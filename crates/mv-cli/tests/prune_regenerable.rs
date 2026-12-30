@@ -1,9 +1,5 @@
 //! Project-declared ignored output must pass the same prune and summary gates.
 
-// Unix only: not ported yet. Removing worktrees works on Windows; see
-// `windows_removal_tests` in mv-state.
-#![cfg(unix)]
-
 #[allow(dead_code)]
 mod support;
 
