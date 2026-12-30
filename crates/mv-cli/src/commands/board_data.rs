@@ -3177,9 +3177,9 @@ fn resolve_tasks_from(
                 agents,
                 now,
                 legacy_owner,
+                acknowledged.contains(task_id),
                 &mut lane_probe_cache,
             )?;
-            task.acknowledged = acknowledged.contains(task_id);
             let listed = event
                 .effective_pane()
                 .and_then(|pane| agents?.by_pane(pane));
@@ -3621,6 +3621,7 @@ fn resolve_title(root: &Path, task_id: &str, branch: Option<&str>) -> Option<Str
     Some(mv_board::layout::sanitize_title(line))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_one_task(
     task_id: &str,
     root: &Path,
@@ -3628,6 +3629,7 @@ fn resolve_one_task(
     agents: Option<&LiveAgentIndex<'_>>,
     now: OffsetDateTime,
     legacy_owner: bool,
+    acknowledged: bool,
     lane_probe_cache: &mut LaneProbeCache,
 ) -> Option<DispatchedTaskSnapshot> {
     let dispatch = events.dispatch;
@@ -3703,7 +3705,6 @@ fn resolve_one_task(
     };
 
     let limited_count = events.limited_count;
-    let acknowledged = events.acknowledged.is_some();
 
     // `board.py`'s `_state_elapsed`: "how long has this task held its
     // *current* state" — `finished_at` (when a terminal outcome exists)
