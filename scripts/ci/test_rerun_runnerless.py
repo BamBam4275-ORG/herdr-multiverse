@@ -131,7 +131,7 @@ def decide(jobs, attempt="1", raw=None):
     stdin = raw if raw is not None else json.dumps({"total_count": len(jobs), "jobs": jobs})
     return subprocess.run(
         ["sh", str(SCRIPT), "decide", str(attempt)],
-        input=stdin, capture_output=True, text=True, check=False,
+        input=stdin, capture_output=True, text=True, check=False, timeout=30,
     )
 
 
@@ -240,7 +240,7 @@ class RerunModeTests(unittest.TestCase):
 
     def rerun(self, run_id=RUN_ID):
         return subprocess.run(["sh", str(SCRIPT), "rerun", str(run_id)], env=self.env,
-                              capture_output=True, text=True, check=False)
+                              capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=30)
 
     def calls(self):
         log = self.fake / "calls.log"
@@ -350,7 +350,7 @@ class ShouldRequestTests(unittest.TestCase):
         if needs_json is not None:
             run_env["NEEDS_JSON"] = needs_json
         return subprocess.run(["sh", str(SCRIPT), "should-request"], env=run_env,
-                              capture_output=True, text=True, check=False)
+                              capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=30)
 
     def calls(self):
         log = self.fake / "calls.log"

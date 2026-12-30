@@ -16,7 +16,7 @@ def build_rust_binary() -> str:
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
-        check=True,
+        check=True, stdin=subprocess.DEVNULL, timeout=600,
     )
     # Cargo reports the actual executable, including a custom CARGO_TARGET_DIR.
     for line in proc.stdout.splitlines():
@@ -43,7 +43,7 @@ def build_fake_herdr_binary() -> str:
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
-        check=True,
+        check=True, stdin=subprocess.DEVNULL, timeout=600,
     )
     for line in proc.stdout.splitlines():
         message = json.loads(line)

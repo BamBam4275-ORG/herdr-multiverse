@@ -125,8 +125,10 @@ tags.
   SHA-256 and the release's own checksums file, then
   `gitleaks git --redact --config .gitleaks.toml`) all run on
   `ubuntu-latest`. One darwin job on `macos-latest` runs `cargo test
-  --locked --all-features --no-fail-fast -p mv-cli -p mv-engine -p
-  mv-state` for crates that contain `cfg(target_os = "macos")` code.
+  --workspace --locked --all-features --no-fail-fast` for all seven crates,
+  including the private-file and lock tests in `mv-core`.
+  The `test` job runs `scripts/ci/source_refs.py` to reject numbered source
+  references in docs. Use file paths and symbol names instead.
   The `test` and `darwin` jobs also check `tests/platform-gated.txt` with
   `python3 -B scripts/ci/platform_gated_tests.py --check --platform linux`
   and `--platform macos`, respectively, and summarize tests excluded on

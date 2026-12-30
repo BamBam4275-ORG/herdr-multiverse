@@ -20,8 +20,20 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use rustix::fs::{flock, FlockOperation};
-use rustix::io::Errno;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+#[cfg(not(any(unix, windows)))]
+compile_error!("mv-core supports only Unix and Windows targets");
+
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
+
+pub use platform::open_lock_file;
+use platform::{check_supported, create_private_dir, create_private_dir_all, set_owner_only};
 
 /// The one conservative, process-wide default timeout every named lock in
 /// the Python original uses unless a caller asks for a shorter one in
@@ -106,7 +118,7 @@ impl LockGuard {
 impl Drop for LockGuard {
     fn drop(&mut self) {
         if let Some(held) = self.held.take() {
-            let _ = flock(&held.file, FlockOperation::Unlock);
+            let _ = platform::unlock(&held.file);
             HELD_LOCKS.with(|locks| {
                 locks.borrow_mut().remove(&held.path);
             });
@@ -123,6 +135,7 @@ impl Drop for LockGuard {
 /// exist, the same way `_locked_path` does before ever trying to open the
 /// lock file itself.
 pub fn acquire(path: &Path, lock_name: &str, timeout: Duration) -> Result<LockGuard, LockError> {
+    check_supported()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         set_owner_only(parent)?;
@@ -146,6 +159,7 @@ pub fn acquire_fair(
     lock_name: &str,
     timeout: Duration,
 ) -> Result<LockGuard, LockError> {
+    check_supported()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         set_owner_only(parent)?;
@@ -173,6 +187,7 @@ pub fn acquire_with<F>(
 where
     F: FnOnce() -> io::Result<File>,
 {
+    check_supported()?;
     acquire_inner(path, lock_name, timeout, false, open)
 }
 
@@ -232,14 +247,7 @@ pub fn acquire_sidecar_preserving_parent(
 ) -> Result<LockGuard, LockError> {
     acquire_with(path, lock_name, LOCK_ACQUIRE_TIMEOUT, || {
         if let Some(parent) = path.parent() {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(parent)?;
+            create_private_dir_all(parent)?;
         }
         open_lock_file(path)
     })
@@ -256,17 +264,8 @@ fn flock_file(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         // Past the deadline too: a free lock is an earlier waiter's to take.
-        if ticket.is_none_or(Ticket::is_first) {
-            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(file),
-                // `EWOULDBLOCK` and `EAGAIN` are the same value on every target
-                // this workspace builds for, so matching both is a redundant
-                // pattern the compiler rejects; `EAGAIN` alone covers both.
-                // `EACCES` is included because some systems with mandatory
-                // locking enabled can also report a held `flock` that way.
-                Err(Errno::AGAIN) | Err(Errno::ACCESS) => {}
-                Err(errno) => return Err(io::Error::from(errno).into()),
-            }
+        if ticket.is_none_or(Ticket::is_first) && platform::try_lock_exclusive(&file)? {
+            return Ok(file);
         }
         if remaining.is_zero() {
             return Err(LockAcquireTimeoutError {
@@ -306,7 +305,7 @@ impl Ticket {
             let path = dir.join(format!("{number:020}"));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => {
-                    let _ = flock(&file, FlockOperation::NonBlockingLockExclusive);
+                    let _ = platform::try_lock_exclusive(&file);
                     return Some(Self {
                         file,
                         dir,
@@ -348,9 +347,7 @@ impl Ticket {
             let idle = now
                 .duration_since(touched)
                 .unwrap_or_else(|early| early.duration());
-            if idle > TICKET_DEAD_AFTER
-                && flock(&ticket, FlockOperation::NonBlockingLockShared).is_ok()
-            {
+            if idle > TICKET_DEAD_AFTER && platform::probe_shared(&ticket).is_ok() {
                 let _ = fs::remove_file(&path);
             } else if idle <= TICKET_STOPPED_AFTER {
                 first = false;
@@ -461,69 +458,12 @@ pub fn enter_hold_phase(path: &Path, phase: &'static str) {
     });
 }
 
-/// Open (creating if needed) the lock file itself, refusing to follow a
-/// symlink at `path` on unix (`O_NOFOLLOW`, which fails with `ELOOP`), so a
-/// symlink swapped in after a caller's own lexical check cannot redirect
-/// the lock — or its mode change — onto another file. The `0600` mode is
-/// applied to the opened descriptor (`fchmod`), never by path, and is
-/// best-effort: a filesystem that refuses it still gets a working lock.
-///
-/// The file is opened read + append and is neither truncated nor locked
-/// here: [`acquire`] flocks it, and a caller that keeps its own lock
-/// (`mv-state`'s non-blocking sweep lock, say) can reuse this opener and
-/// then truncate (`set_len(0)`) before writing a marker through the
-/// returned descriptor. Missing parent directories are not created.
-#[cfg(unix)]
-pub fn open_lock_file(path: &Path) -> io::Result<File> {
-    use rustix::fs::{fchmod, Mode, OFlags};
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
-    let _ = fchmod(&file, Mode::from_raw_mode(0o600));
-    Ok(file)
-}
-
-/// Open (creating if needed) the lock file itself, read + append; see the
-/// unix variant for the symlink refusal and `0600` mode applied there.
-#[cfg(not(unix))]
-pub fn open_lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)
-}
-
-#[cfg(unix)]
-fn set_owner_only(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn set_owner_only(_dir: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
-}
-
-#[cfg(test)]
+// These lock tests require Unix flock, modes and symlink semantics.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use rustix::fs::{flock, FlockOperation};
+    use rustix::io::Errno;
     use std::sync::mpsc;
 
     #[test]
@@ -1189,5 +1129,23 @@ mod tests {
         assert_eq!(phases(), None);
         // The lock itself is free again.
         assert!(lock().file().is_some());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn timing_and_empty_guard_access_do_not_touch_the_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/lock");
+        // Acquiring a real Windows guard always refuses. An empty guard has no OS state.
+        let guard = LockGuard { held: None };
+        assert!(guard.file().is_none());
+        let timed = time_hold(guard, &path, "test");
+        enter_hold_phase(&path, "next");
+        drop(timed);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

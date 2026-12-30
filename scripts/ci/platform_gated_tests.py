@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inventory literal Rust #[test] items under target_os cfg attributes.
+"""Inventory literal Rust #[test] items under platform cfg attributes.
 
 No compiler or third-party packages are needed. Handles nested inline modules,
 file modules, and all/any/not cfg expressions. Macro expansion and cfg_attr
@@ -134,8 +134,8 @@ def parse_source(source, path):
     return tests, modules
 
 
-def has_target_os(gates):
-    return any("target_os" in gate for gate in gates)
+def has_platform_gate(gates):
+    return any(any(name in gate for name in ("target_os", "unix", "windows")) for gate in gates)
 
 
 def collect(root):
@@ -155,7 +155,7 @@ def collect(root):
         tests, modules = parsed[path]
         for test in tests:
             gates = inherited + test.gates
-            if has_target_os(gates):
+            if has_platform_gate(gates):
                 found.add(Test(Path(test.path).relative_to(root).as_posix(), test.line, test.name, gates))
         for module in modules:
             if module.path in parsed:
@@ -203,7 +203,13 @@ def evaluate(tokens, platform):
             if name == "any":
                 return True if True in args else None if None in args else False
             raise ValueError(f"unsupported cfg operator: {name}")
-        return True if name == "test" else None
+        if name == "test":
+            return True
+        # Only these three CI platforms have a known target family here.
+        # A different target_os remains unknown rather than guessed Unix.
+        if name in ("unix", "windows") and platform in ("linux", "macos", "windows"):
+            return (platform == "windows") == (name == "windows")
+        return None
 
     result = expr()
     if position != len(tokens):
@@ -230,14 +236,14 @@ def report(tests, platform=None):
         lines.extend(f"- `{test.name}` at `{test.path}:{test.line}`" for test in group)
         lines.append("")
     if not selected:
-        lines.append("No tests are gated out by target_os on this platform.\n")
+        lines.append("No tests are gated out by platform cfg on this platform.\n")
     return "\n".join(lines) + "\n"
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=REPO, help="repository to scan")
-    parser.add_argument("--platform", help="Rust target_os value, e.g. linux or macos")
+    parser.add_argument("--platform", help="Rust target_os value, e.g. linux, macos or windows")
     parser.add_argument("--summary", type=Path, help="append Markdown to this GitHub step summary")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="fail if tests/platform-gated.txt differs")

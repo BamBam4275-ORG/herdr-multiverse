@@ -87,6 +87,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check documentation source references
+        run: |
+          python3 -B scripts/ci/test_source_refs.py
+          python3 -B scripts/ci/source_refs.py
       - name: Check and summarize platform-gated tests
         run: python3 -B scripts/ci/platform_gated_tests.py --check --platform linux --summary "$GITHUB_STEP_SUMMARY"
       - name: Test platform-gated test parser
@@ -310,14 +314,56 @@ jobs:
         with:
           toolchain: "1.99.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Test crates with macOS-only cfg
+      - name: Test all workspace crates on macOS
         # macOS filesystems reject non-UTF-8 names, so only ps is required.
         env:
           MV_REQUIRE_CAPABILITIES: process-inspection
-        run: cargo test --locked --all-features --no-fail-fast -p mv-cli -p mv-engine -p mv-state
+        run: cargo test --workspace --locked --all-features --no-fail-fast
       - name: Clean workspace temp artifacts
         if: always()
         run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  windows-core-check:
+    name: mv-core Windows GNU compile
+    timeout-minutes: 10
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check -p mv-core --locked --target x86_64-pc-windows-gnu --all-targets
+
+  windows-core:
+    name: mv-core Windows MSVC refusals
+    timeout-minutes: 10
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_TEST_THREADS: 4
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check and summarize platform-gated tests
+        run: python3 -B scripts/ci/platform_gated_tests.py --check --platform windows --summary "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test -p mv-core --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
 
   # GitHub cancels a hosted job left about 15 minutes without a runner
   # (seen on macos-latest). This hook runs after every run (about 10 s);
@@ -331,7 +377,7 @@ jobs:
   # left alone (skipped, not failed); a human reruns those.
   runnerless-rerun:
     name: request runnerless rerun
-    needs: [fmt, clippy, rustdoc, test, release-scale-budgets, release-build, msrv, deny, secrets, release-tests, darwin]
+    needs: [fmt, clippy, rustdoc, test, release-scale-budgets, release-build, msrv, deny, secrets, release-tests, darwin, windows-core-check, windows-core]
     timeout-minutes: 5
     if: always() && github.repository == 'BamBam4275-ORG/herdr-multiverse' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: ubuntu-latest

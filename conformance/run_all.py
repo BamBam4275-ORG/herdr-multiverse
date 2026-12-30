@@ -126,7 +126,7 @@ def run_history_runner_tests(repo_root: Path = REPO_ROOT) -> bool:
         cwd=repo_root,
         capture_output=True,
         text=True,
-        check=False,
+        check=False, stdin=subprocess.DEVNULL, timeout=600,
     )
     if result.returncode != 0:
         print(result.stdout)

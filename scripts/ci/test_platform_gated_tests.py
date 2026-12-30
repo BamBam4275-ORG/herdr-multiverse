@@ -13,7 +13,7 @@ import platform_gated_tests as gated
 class ParserTests(unittest.TestCase):
     def parse(self, source):
         tests, _ = gated.parse_source(source, "crates/example/src/lib.rs")
-        return [test for test in tests if gated.has_target_os(test.gates)]
+        return [test for test in tests if gated.has_platform_gate(test.gates)]
 
     def test_target_os_and_attribute_order_and_lines(self):
         tests = self.parse('''// leading comment
@@ -105,6 +105,20 @@ fn linux_with_feature() {}
         summary = gated.report(tests, "macos")
         self.assertIn("(2 of 3)", summary)
         self.assertNotIn("`unknown_feature`", summary)
+
+    def test_unix_windows_and_nested_family_expressions(self):
+        tests = self.parse('''#[cfg(unix)]
+#[test] fn unix_only() {}
+#[cfg(windows)]
+#[test] fn windows_only() {}
+#[cfg(all(test, not(windows), any(unix, feature = "optional")))]
+#[test] fn nested() {}
+''')
+        self.assertEqual(len(tests), 3)
+        for platform in ("linux", "macos"):
+            self.assertEqual([gated.evaluate(test.gates[0], platform) for test in tests], [True, False, True])
+        self.assertEqual([gated.evaluate(test.gates[0], "windows") for test in tests], [False, True, False])
+        self.assertIsNone(gated.evaluate(tests[0].gates[0], "unknown"))
 
     def test_malformed_source_is_an_error(self):
         with self.assertRaises(ValueError):
@@ -198,6 +212,20 @@ mod nested { #[test] fn nested_test() {} }
         self.assertIn("(2 of 2)", gated.report(tests, "linux"))
         self.assertIn("(0 of 2)", gated.report(tests, "macos"))
 
+    def test_split_file_modules_inherit_family_gates(self):
+        self.lib.write_text("mod split;\n", encoding="utf-8")
+        (self.source / "split.rs").write_text("#[cfg(unix)] mod unix;\n#[cfg(windows)] mod windows;\n", encoding="utf-8")
+        split = self.source / "split"
+        split.mkdir()
+        for platform in ("unix", "windows"):
+            (split / f"{platform}.rs").write_text("#[cfg(test)] mod tests { #[test] fn refuses() {} }\n", encoding="utf-8")
+        tests = gated.collect(self.root)
+        self.assertEqual(len(tests), 2)
+        for platform in ("linux", "macos", "windows"):
+            self.assertIn("(1 of 2)", gated.report(tests, platform))
+        self.assertEqual(self.run_main("--update")[0], 0)
+        self.assertEqual(self.run_main("--check", "--platform", "windows")[0], 0)
+
     def test_missing_inventory_fails(self):
         code, _, error = self.run_main("--check")
         self.assertEqual(code, 1)
@@ -221,12 +249,42 @@ mod nested { #[test] fn nested_test() {} }
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_darwin_runs_every_workspace_crate(self):
+        from test_workflows import collect_jobs
+
+        workflow = (gated.REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = {name: body for name, _, body in collect_jobs(workflow)}
+        self.assertIn("cargo test --workspace --locked --all-features --no-fail-fast", jobs["darwin"])
+
+    def test_windows_jobs_preserve_compile_and_refusal_boundaries(self):
+        from test_workflows import collect_jobs
+
+        workflow = (gated.REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = {name: body for name, _, body in collect_jobs(workflow)}
+        check = jobs["windows-core-check"]
+        self.assertIn("runs-on: ubuntu-latest", check)
+        self.assertIn("targets: x86_64-pc-windows-gnu", check)
+        self.assertIn("cargo check -p mv-core --locked --target x86_64-pc-windows-gnu --all-targets", check)
+        native = jobs["windows-core"]
+        self.assertIn("runs-on: windows-2025", native)
+        self.assertIn("shell: bash", native)
+        self.assertIn("GIT_CONFIG_KEY_0: core.autocrlf", native)
+        self.assertIn('GIT_CONFIG_VALUE_0: "false"', native)
+        self.assertIn("cargo test -p mv-core --locked --target x86_64-pc-windows-msvc --all-features", native)
+        for name in ("windows-core-check", "windows-core"):
+            self.assertIn(name, jobs["runnerless-rerun"].split("timeout-minutes:")[0])
+
+    def test_no_non_unix_security_fallbacks_remain(self):
+        source = gated.REPO / "crates/mv-core/src"
+        for path in source.rglob("*.rs"):
+            self.assertNotIn("#[cfg(not(unix))]", path.read_text(encoding="utf-8"), str(path))
+
     def test_platform_summaries_and_parser_check_are_wired(self):
         from test_workflows import collect_jobs
 
         workflow = (gated.REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         jobs = {name: body for name, _, body in collect_jobs(workflow)}
-        for job, platform in (("test", "linux"), ("darwin", "macos")):
+        for job, platform in (("test", "linux"), ("darwin", "macos"), ("windows-core", "windows")):
             command = (
                 "python3 -B scripts/ci/platform_gated_tests.py --check "
                 f'--platform {platform} --summary "$GITHUB_STEP_SUMMARY"'
