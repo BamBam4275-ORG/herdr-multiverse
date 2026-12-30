@@ -14339,7 +14339,8 @@ review_scope = "repo"
         let report = &plan.dry_run_report;
         let cwd = crate::commands::canonical(&request.project_path)
             .unwrap()
-            .join(".multiverse/worktrees")
+            .join(".multiverse")
+            .join("worktrees")
             .join(&plan.task_id);
         assert!(report.starts_with(&format!("DRY RUN — nothing was created. No pane, no agent, no files, no log entry.\n\nCARD  {}\n{CARD_RULE}\n  role        Builder\n  column      Execute  (stage, not a role — spec §12)\n", plan.task_id)));
         assert!(report.contains("  agent       sb-buil-cx\n  write scope declared\n  scope       src/**\n  scope       README.md\n"));

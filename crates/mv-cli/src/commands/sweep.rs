@@ -7447,8 +7447,9 @@ mod tests {
                 let config = load_sandbox(&config_path);
                 let project = &config.projects["sandbox"];
                 let seat = config.nexus_account("sandbox").unwrap();
-                let sidecar = root.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE);
-                let park = root.join(super::super::lifecycle::QUOTA_PARK_FILE);
+                let sidecar =
+                    mv_core::path::join(&root, mv_engine::nexus_seed::PASSDOWN_STATE_FILE);
+                let park = mv_core::path::join(&root, super::super::lifecycle::QUOTA_PARK_FILE);
                 std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
                 let (bad, other, contents) = if unreadable == "passdown.state" {
                     (&sidecar, &park, "pool=held\nresumed_on=alpha\n".to_string())
