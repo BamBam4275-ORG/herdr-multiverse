@@ -31,7 +31,7 @@ impl FinishedPane {
                 ""
             };
             let path = sandbox.root.join("config/config.toml");
-            let config = fs::read_to_string(&path)
+            let mut config = fs::read_to_string(&path)
                 .unwrap()
                 .replace(
                     "kind = \"codex\"",
@@ -45,6 +45,16 @@ impl FinishedPane {
                     "codex = \"gpt-test\"",
                     &format!("codex = \"gpt-test\"\n{kind} = \"test-model\""),
                 );
+            if kind == "antigravity" {
+                // The fake cannot start an Antigravity turn. The pane that is
+                // already there is the subject; a new one may be Codex.
+                config = config.replace("scout = [\"test-seat\"]", "scout = [\"new-seat\"]");
+                config.push_str(&format!(
+                    "\n[accounts.new-seat]\nkind = \"codex\"\nshort = \"cx\"\n\
+                     config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\npool = \"codex:new\"\n",
+                    sandbox.root.join("codex-home").to_str().unwrap()
+                ));
+            }
             fs::write(path, config).unwrap();
         }
         let reply = sandbox.herdr(&[
@@ -528,7 +538,12 @@ sys.exit(reply.returncode)
             .as_array()
             .unwrap()
             .iter()
-            .find(|agent| agent["agent"] == "claude" && agent["name"] != AGENT)
+            .find(|agent| {
+                // The fake's fleet has Claude agents of other projects.
+                agent["agent"] == "claude"
+                    && agent["name"] != AGENT
+                    && agent["cwd"] == json!(fixture.sandbox.project)
+            })
             .expect("successful turn must leave its Claude pane open");
         fixture.pane = kept["pane_id"].as_str().unwrap().to_owned();
         let calls: Vec<Vec<String>> = fs::read_to_string(calls_path)
@@ -540,7 +555,7 @@ sys.exit(reply.returncode)
         assert_eq!(
             fixture.read_screen().as_deref(),
             Some(running),
-            "{state:#}\n{report}\n{calls:?}"
+            "{report}\n{calls:?}"
         );
         if council {
             // Council leaves outcome recording to reconciliation. Recording
