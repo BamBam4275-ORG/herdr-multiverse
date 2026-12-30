@@ -951,7 +951,7 @@ mod tests {
     use crate::runner::platform::{command_launch_line, task_dir};
     use crate::runner::test_support::{fixture, guarded_launch_script, timing};
     use std::fs::{DirBuilder, File, OpenOptions};
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     use std::process::Command;
 
     /// A fake "real binary" that appends its argv to `<name>.log`, each
