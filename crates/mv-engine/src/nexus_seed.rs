@@ -301,7 +301,11 @@ pub fn resolve_passdown(repository: &Path) -> Option<PathBuf> {
     if !pending {
         return None;
     }
-    let passdown = repository.join(PASSDOWN_FILE);
+    // Part by part: a prompt shows this path, and on Windows it is not to mix
+    // both separators.
+    let passdown: PathBuf = PASSDOWN_FILE
+        .split('/')
+        .fold(repository.to_path_buf(), |path, part| path.join(part));
     passdown.is_file().then_some(passdown)
 }
 

@@ -4639,7 +4639,7 @@ mod tests {
             let status = trip(dir.path(), "pool", now, request).unwrap();
             let evidence = status.evidence_path.unwrap();
             assert!(
-                evidence.ends_with(&format!("/20261102T120000Z-pool+{task}+1.txt")),
+                Path::new(&evidence).ends_with(format!("20261102T120000Z-pool+{task}+1.txt")),
                 "{evidence}"
             );
             assert_eq!(&fs::read_to_string(evidence).unwrap(), screen);

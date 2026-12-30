@@ -204,14 +204,16 @@ fn normalized(path: &Path) -> Result<PathBuf, Refusal> {
     let mut result = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::RootDir | Component::Normal(_) => result.push(component),
+            // A drive, too: the callers compare the whole path with the root's.
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                result.push(component);
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 if !result.pop() {
                     return Err(Refusal("path escapes project root".into()));
                 }
             }
-            Component::Prefix(_) => return Err(Refusal("unsupported path prefix".into())),
         }
     }
     Ok(result)
@@ -315,7 +317,11 @@ fn inspect_inner(
         truncated: false,
     };
     for (path, mut reader) in opened {
-        output.append(&format!("== {} ==\n", path.to_string_lossy()));
+        let parts: Vec<_> = path
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect();
+        output.append(&format!("== {} ==\n", parts.join("/")));
         let mut number = 0;
         loop {
             number += 1;
@@ -618,10 +624,18 @@ mod tests {
             }
         }
     }
+    #[cfg(unix)]
+    const PROJECT: &str = "/project";
+    #[cfg(unix)]
+    const CWD: &str = "/project/src";
+    #[cfg(windows)]
+    const PROJECT: &str = r"C:\project";
+    #[cfg(windows)]
+    const CWD: &str = r"C:\project\src";
     fn request(paths: &[PathBuf]) -> InspectRequest<'_> {
         InspectRequest {
-            project_root: Path::new("/project"),
-            cwd: Path::new("/project/src"),
+            project_root: Path::new(PROJECT),
+            cwd: Path::new(CWD),
             paths,
             lines: Some(LineRange { first: 2, last: 3 }),
             matcher: None,
@@ -647,6 +661,28 @@ mod tests {
         assert_eq!(audit.records[0].bytes, output.len());
         assert_eq!(audit.records[0].outcome, "ok");
         assert!(!format!("{:?}", audit.records[0]).contains("second"));
+    }
+
+    /// Fails if a drive letter makes every path a refusal, or if another drive,
+    /// a path relative to a drive or one climbing over the root gets through.
+    #[cfg(windows)]
+    #[test]
+    fn inspect_takes_paths_with_this_drive_and_no_other() {
+        let mut files = Files::default();
+        files.text("src/code.rs", "first\nsecond\nthird\n");
+        for (path, allowed) in [
+            (r"C:\project\src\code.rs", true),
+            (r"c:\project\src\code.rs", true),
+            (r"\project\src\code.rs", true),
+            (r"D:\project\src\code.rs", false),
+            (r"C:code.rs", false),
+            (r"\\host\share\project\src\code.rs", false),
+            (r"C:\project\..\..\..\project\src\code.rs", false),
+        ] {
+            let paths = [PathBuf::from(path)];
+            let result = inspect(&files, &request(&paths), &redact, &mut Audit::default());
+            assert_eq!(result.is_ok(), allowed, "{path}: {result:?}");
+        }
     }
 
     #[test]

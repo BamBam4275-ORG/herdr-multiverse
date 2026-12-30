@@ -98,6 +98,10 @@ fn verify_path(root: &Path, path: &Path) -> Result<(), DirectivesError> {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(DirectivesError::SymlinkRefusal(path.into()));
         }
+        // On Windows a file that is replaced between these two steps resolves to
+        // no path in `root`. No link is missed without them: `path` is always
+        // one name in `root`, and a junction counts as a link above.
+        Ok(_) if cfg!(windows) => {}
         Ok(_) => {
             let resolved = fs::canonicalize(path).map_err(|e| io_error(path, e))?;
             let root = fs::canonicalize(root).map_err(|e| io_error(root, e))?;
