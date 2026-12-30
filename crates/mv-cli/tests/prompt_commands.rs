@@ -185,6 +185,7 @@ fn cases(project: &str) -> Vec<Case> {
                 "Placeholder option B",
                 "--recommend",
                 "1",
+                "--ordinary",
             ]),
         },
         Case {
@@ -302,6 +303,16 @@ fn cases(project: &str) -> Vec<Case> {
             source: "prompts/role-nexus-home.md",
             expect: "multiverse activity broadcast",
             args: s(&["activity", "broadcast", "Placeholder message text", "--ask"]),
+        },
+        Case {
+            source: "prompts/role-nexus-home.md",
+            expect: "multiverse pickers --decisions --json",
+            args: s(&["pickers", "--decisions", "--json"]),
+        },
+        Case {
+            source: "prompts/role-nexus-home.md",
+            expect: "multiverse pickers --pass-on <card>",
+            args: s(&["pickers", "--pass-on", "20261229-b-abc123"]),
         },
         Case {
             // "`multiverse scratch open|read|close`" names three

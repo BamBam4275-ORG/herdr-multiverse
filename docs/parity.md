@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 39 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `pickers`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
+Python top-level subcommands: 27. Rust top-level subcommands: 40 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `pickers`, `queue`, `status`, `timer`, `up`, `upgrade-prep`, and `web` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -119,6 +119,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 39 (`config`, `dow
 | `timer uninstall` | — | yes (Rust-only) |
 | `up` | — | yes (Rust-only) |
 | `upgrade-prep` | — | yes (Rust-only) |
+| `web` | — | yes (Rust-only) |
 | `workers` | yes | yes |
 | `worktrees` | yes | yes |
 | `config` | — | yes (Rust-only) |
@@ -456,6 +457,7 @@ Rust about: Record a question for the operator
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
 | `--option` | repeat TEXT | repeat TEXT |  |
+| `--ordinary` | absent | flag | Rust-only. Every option can be undone and none deletes, spends, touches credentials, or changes production or a release, so the card may be answered with one click on the [local page](configuration.md#answering-an-ordinary-question). |
 | `--priority` | VAL {P1, P2, P3} | PRIORITY |  |
 | `--recommend` | N, required | N |  |
 | `--role` | VAL | ROLE | Python free text; Rust closed worker-role list. |
@@ -1201,7 +1203,7 @@ Rust about: Halt dispatch, wrap each open Nexus hub-last, and write the upgrade-
 
 Rust-only. Python has no matching subcommand.
 
-Rust about: List panes with an open picker; --focus jumps to one without typing into it
+Rust about: List panes with an open picker, or the open decisions; focus a pane or pass an answer on
 
 No positionals.
 
@@ -1209,14 +1211,40 @@ No positionals.
 |---|---|---|
 | `--json` | flag | Emit machine-readable JSON |
 | `--focus` | N\|PANE | Focus picker N (1-based) or this pane id; never types into the pane. Conflicts with `--json`. |
+| `--decisions` | flag | List open decision cards instead of pickers. Conflicts with `--focus`. |
+| `--pass-on` | CARD | Send the local page's answer on this card to its project; hub session only. Conflicts with every other flag here. |
 
-Read-only. One `herdr agent list`, then one `pane read --source visible` per live agent. A pane is listed when its Herdr status is `blocked` or its visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). Empty prints `no open pickers` and exits 0. `--focus` runs `herdr agent focus` only — never `agent prompt`, never send-keys, never dismisses the picker. `--watch` is not implemented yet.
+Read-only except for `--pass-on`. One `herdr agent list`, then one `pane read --source visible` per live agent. A pane is listed when its Herdr status is `blocked` or its visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). Empty prints `no open pickers` and exits 0. `--focus` runs `herdr agent focus` only — never `agent prompt`, never send-keys, never dismisses the picker. `--watch` is not implemented yet.
 
 `--json` shape (stable script surface). One JSON object, alphabetical keys:
 
 ```json
 {"pickers":[{"agent":"sandbox-buil-ts","options":2,"pane":"w1:p1","project":"sandbox","question":"Which fix should ship first?","status":"blocked"}]}
 ```
+
+`--decisions` lists every configured project's `asked` cards, those that need an answer first and oldest first, as `dN  project  card  state  asked-at  question`. `state` is `open`, `recorded` (the project wrote the answer with `backlog answer`), `waiting` (answered on the local page; the hub has not passed it on), `sent`, or `void` (answered on the local page, but that answer does not count). `answered_by` says who recorded the answer, or is null. `chosen` is the text of the option clicked on the page, from the answer's own record and never from the card's present options; it is null for any other answer. `void` is the reason why an answer from the page does not count, or null. Empty prints `no open decisions` and exits 0. A project whose backlog cannot be read is named on stderr and the command exits 1 after listing the rest. With `--json`, `pass_on` is the line the hub still has to send to the card's project, or null, and `hub` is `up`, `down`, `unknown`, `not-configured`, or null when no answer waits on it:
+
+```json
+{"decisions":[{"answer":"2","answered_at":"2026-12-29T10:05:00+00:00","answered_by":"answered on the local page","card":"20261229-b-abc123","chosen":"the tests","created_at":"2026-12-29T10:00:00+00:00","options":["the parser","the tests"],"pass_on":"ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: option 2, \"the tests\"","project":"sandbox","question":"Which fix ships first?","recommendation":2,"state":"waiting","void":null}],"hub":"down"}
+```
+
+An answer is `sent` when one verified, unrelayed hub message to the project holds the line `ANSWERED ON THE LOCAL PAGE <answered_at> <card>: option <number>, "<option>"`, built from the answer's own record and compared character for character. `<option>` is the option's text as it was clicked, with nothing escaped: quotes in it stay as they are, and the line's last quote ends it. A control character, which only a card written by hand can hold, is cleaned as in the list. The line must stand alone, from the start of the body or of a line to the end of the body or of a line; other lines are allowed around it. Any difference leaves the answer `waiting`, including a body that `activity send` redacted.
+
+`--pass-on CARD` sends that line, for a `waiting` card of another project, from the card straight into the message, and prints `sent to <project>: <line>`. It uses the code of `activity send`: the same pairing check, which the hub always passes, and the same signature. It takes the full card id. It exits 1 without sending outside the hub's own claimed session, or when the card has nothing to pass on; 2 when the session's claim was replaced, as for every other write; and 3 for an unknown card. A second run finds the answer `sent` and exits 1. See [how the hub passes an answer on](cheat-sheet.md#passing-on-an-answer-from-the-local-page).
+
+### `web`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Show the open decision cards on a local web page and answer ordinary ones
+
+No positionals.
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--no-open` | flag | Print the link instead of opening a browser |
+
+Shows the cards of `pickers --decisions` on a page at `http://127.0.0.1:<port>/`, on a port the system picks at each start. One click answers a card filed with `backlog ask --ordinary`: it is recorded as an annotation with `by=local-page` whose note is the option's number. The same line keeps the option's exact text (`option=`) and a SHA-256 digest of the question, why, options and recommendation (`digest=`); older versions read the line and skip both. The answer stops counting once the card no longer matches them. Then the hub's inbox gets a notice. Only shows the cards when an agent started it or under `MULTIVERSE_READ_ONLY=1`. Runs in the foreground and exits 0 on Ctrl-C, `SIGTERM`, or after 15 minutes without a request from a session. Exits 1 if it cannot listen and 3 if the config cannot be loaded. The routes and the JSON behind the page are not a script surface; scripts use `pickers --decisions --json`. Limits: [the local decisions page](configuration.md#the-local-decisions-page-multiverse-web).
 
 ### `workers`
 

@@ -1150,9 +1150,13 @@ Inbox/replay show `multiverse (verified)`; show prints `verified` on its own
 line. Only the quoted words carry the same authority as standing directives,
 including approvals they name. The hub labels its own notes and decisions
 as the hub's and never marks inbound mail, pastes or other projects' text as
-human words. Other projects' mail and unverified or relayed hub messages are
-never the human. A worker lane or pasted command under the hub directory can
-produce `from=multiverse` but cannot produce `verified`.
+human words. An answer clicked on the local page has
+[a line of its own](cheat-sheet.md#passing-on-an-answer-from-the-local-page):
+it settles its own card only, does not prove that a person gave it, and never
+approves a delete, spending, credentials, production or a release. Other projects'
+mail and unverified or relayed hub messages are never the human. A worker lane
+or pasted command under the hub directory can produce `from=multiverse` but
+cannot produce `verified`.
 
 Neither relayed approval nor standing directives bypasses a gate the seat's
 settings refuse or grants a scheduled job or capability they do not already
@@ -2513,12 +2517,12 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin wrapper sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
 | `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin wrapper sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |
 | `MULTIVERSE_INVOCATION` | The command a pane uses to re-invoke Multiverse; set by the start action | plugin wrapper, Nexus seed renderer |
-| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` or `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `sweep --tick` skips live `grok` probes; `status --write` is refused with exit 1 before refreshing usage providers or writing `status.json`; `check` skips its newer-release lookup; `heavy run` still joins the FIFO queue | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `status`; `check`; `heavy` |
+| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` and `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `sweep --tick` skips live `grok` probes; `status --write` is refused with exit 1 before refreshing usage providers or writing `status.json`; `check` skips its newer-release lookup; `web` only shows the cards; `heavy run` still joins the FIFO queue | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `status`; `check`; `web`; `heavy` |
 | `MULTIVERSE_ALLOW_TEMP_PROJECTS` | `1` lets `start` run when every configured project is under a temporary directory; only test and rehearsal sandboxes set it. `check` also skips its newer-release lookup when it is `1` | `start`; `check`; test harnesses |
 | `MULTIVERSE_PROMPTS_DIR` | Override embedded `prompts/` | `mv-engine::prompts` |
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
 | `MULTIVERSE_DIRECTIVES` | Override the fleet directives directory | `mv-engine::directives` |
-| `MULTIVERSE_TASK_ID` | Full task id a dispatched lane's own session is expected to export; read by `scratch`/`backlog` to find that task's pane/record, and by `backlog add` as the card's source when `--source` is missing | skill playbooks (the docker skill body, `mv-engine::skills`); `mv-engine::runner` exports it to every dispatched lane's pane |
+| `MULTIVERSE_TASK_ID` | Full task id a dispatched lane's own session is expected to export; read by `scratch`/`backlog` to find that task's pane/record, and by `backlog add` as the card's source when `--source` is missing; `web` only shows the cards when it is set | skill playbooks (the docker skill body, `mv-engine::skills`); `mv-engine::runner` exports it to every dispatched lane's pane |
 | `MULTIVERSE_PROJECT` | Configured project name of a dispatched lane, exported beside `MULTIVERSE_TASK_ID` | set by `mv-engine::runner`; `heavy run` reads it to apply that project's `lane_remote` |
 | `HERDR_BIN_PATH` | Override the `herdr` binary Multiverse shells out to | `mv-herdr`; tests and conformance against `fake-herdr` |
 | `MULTIVERSE_ANTIGRAVITY_USAGE` | Absolute path to Home's Antigravity usage file. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json` | `mv-engine::usage::antigravity_usage_path`; `accounts usage` / board / dispatch selector |
@@ -3395,6 +3399,187 @@ The extra time is bounded:
 
 `start_screen_wait_seconds = 0` turns all of this off, and a permission
 prompt fails the start as soon as it is seen.
+
+## The local decisions page (`multiverse web`)
+
+`multiverse web` shows the open decision cards of every configured project on
+a small web page on your own computer. An ordinary question can be answered
+there with one click; all others are answered in the hub pane. The page can do
+nothing else. There is nothing to configure; the limits below are fixed.
+
+It runs in the foreground. It stops on Ctrl-C, or by itself after 15 minutes
+in which no open page asked for the cards. An open page asks every 10 seconds,
+so close its tab to let the program stop. It reads `config.toml` once, at the
+start.
+
+**Getting in.** The command opens your browser with a link that works once,
+within 2 minutes. The page trades the link's code for a session, which it keeps
+in that browser tab, never in a cookie. The session survives a reload, and the
+browser copies it if you duplicate or restore the tab. It ends when the program
+stops. Any other tab needs a new `multiverse web`.
+
+The browser does not get the link itself, because other accounts can list the
+arguments of every process. It gets the path of a small file that only your
+account can read, and that file leads to the link. It is in a new private
+directory under `XDG_RUNTIME_DIR` if that is set, or else under your temporary
+directory. Both are removed when the link is used or expires and when the
+program stops. If the program is killed, they stay behind, but the link in the
+file is dead by then.
+
+The link is printed instead with `--no-open`, over ssh, on Linux without a
+display, or when no browser opened. It is printed as well when the browser has
+not used it after 10 seconds: some browsers on Linux run in a sandbox that
+cannot read the file. Over ssh the command also prints an `ssh -L` port forward
+to run on the computer you sit at. Run it first, then open the link, both within
+the 2 minutes.
+
+**What the page keeps out.** Other machines, other websites open in your browser
+and other accounts on the computer cannot read or answer the cards.
+
+- It listens on 127.0.0.1 only, on a new port at each start, and no option
+  changes that.
+- Every request must name that exact address. The session, the cards and an
+  answer are also refused unless the browser says that the page itself asks. A browser that
+  sends neither `Origin` nor `Sec-Fetch-Site` with them cannot be used.
+- The cards and an answer need the session, and the session needs the link.
+
+**What it does not keep out.**
+
+- A program that runs as you. It can read the file with the link, and read and
+  write the cards on disk anyway. So an answer from the page is never taken as
+  proof that a person gave it.
+- Another account that only wants to get in the way. It cannot read the cards,
+  but it can use up the connections (32 at a time) and so make the page
+  unavailable.
+
+### Answering an ordinary question
+
+A question has a button for each option when all of this is true. The program
+checks it for the list and again when you click:
+
+- Whoever asked it used `multiverse backlog ask --ordinary`. That says that
+  every option can be undone, and that none deletes, spends, touches
+  credentials, or changes production or a release. Changing the question or
+  its options without that flag removes the mark, and older cards have none.
+- Its question, its why and its options hold none of
+  [the words below](#words-that-keep-a-question-off-the-page), and no letters or
+  hidden characters that this check cannot read. They also hold neither of the
+  phrases that mark the hub's own messages, `HUMAN (verbatim, via hub)` and
+  `ANSWERED ON THE LOCAL PAGE`, however these are spaced or punctuated.
+- It has 2 to 20 options, and all of its text can be shown in full. The options
+  must also need no cleaning or redaction.
+- It was never answered before.
+
+Any other card is shown without buttons and says why. Answer it in the hub
+pane. The page takes no free text.
+
+One click records the answer; there is no second question. The card then stays
+where it is and shows `Recorded` with your option in place of its buttons, or
+says in plain words why nothing was recorded. No other card moves because of it.
+The card moves to `Answered` when you reload the page, or once that text was on
+the screen for 30 seconds and neither the pointer nor the focus is on the card.
+A click within half a second after a card appeared or moved does not count. A
+button works once, for 10 minutes, and 30 seconds after a newer list was made,
+which the page asks for every 10 seconds. An answer is refused if anything on
+the card changed after it was shown, a note included, or if the card was
+answered, closed or reopened. Of two clicks at the same time, one is recorded.
+
+The answer is written to the card, marked `answered on the local page`: the
+number of the option, its exact text, and a digest of the question, the why, the
+options and the recommendation you saw. Everything that shows or passes on the
+answer uses this record, never the card's present options. If any of these
+changes later, or the record is damaged, the answer does not count. It is then
+shown with that reason and not passed on, and the question waits for you in the
+hub pane. If the hub had already passed it on, the list says that too. A notice
+goes to the hub's inbox, and nothing else is sent or run. If the notice cannot
+be written, the page says so, and the next start of `multiverse web` that takes
+answers writes it. The hub [passes the answer
+on](cheat-sheet.md#passing-on-an-answer-from-the-local-page) and repeats it to
+you; to change it, tell the hub. An answer from the page never approves a
+delete, spending, credentials, production or a release.
+
+A page answer is also a note on the card. If it arrives after a lane was
+linked, merging that lane keeps the card `asked`, even with `--covers-card`.
+The merge is annotated and the finished task link is cleared; the answer
+and its recorded choice stay on the card for the Nexus to act on.
+
+**When the page only shows the cards.** The page and the terminal say so:
+
+- 8 hours after the link was used. Start `multiverse web` again to answer.
+- When an agent started it: `MULTIVERSE_TASK_ID` is set, the directory is inside
+  `.multiverse/worktrees`, or Herdr lists an agent in the pane or cannot be
+  asked. This stops accidents, not a program acting as you.
+- Under `MULTIVERSE_READ_ONLY=1`.
+
+### Words that keep a question off the page
+
+These count as whole words, in capitals or not, even in a question marked
+`--ordinary`. A false alarm only sends you to the hub pane. The word `cost` is
+not among them, because an option may well say what it costs.
+
+Accents, fullwidth letters and ligatures make no difference: `délète` counts as
+`delete`. A question with a letter outside the Latin script, or with an
+invisible or direction-changing character, never gets buttons, since such a
+character can hide a word. The same goes for rare Latin letters, for signs that
+look like letters, and for emoji that contain an invisible character.
+
+This list is only the second safeguard. It is in English and cannot know every
+way to name a step, and the project that asks also writes the text and sets
+`--ordinary`. The first safeguard does not depend on the text: an answer from
+the page never approves a delete, spending, credentials, production or a
+release, whatever the card says. Nexuses are told to ask for your own words for
+those. There is no separate check that a project cannot influence.
+
+<!-- sensitive-words:start -->
+- Deleting: delete, deletes, deleted, deleting, deletion, deletions, remove,
+  removes, removed, removing, removal, removals, erase, erases, erased, erasing,
+  wipe, wipes, wiped, wiping, purge, purges, purged, purging, prune, prunes,
+  pruned, pruning, destroy, destroys, destroyed, destroying, destructive, nuke,
+  nukes, nuked, nuking, shred, shreds, shredded, shredding, drop, drops,
+  dropped, dropping, discard, discards, discarded, discarding, truncate,
+  truncates, truncated, truncating, overwrite, overwrites, overwritten,
+  overwriting, reset, resets, resetting, uninstall, uninstalls, uninstalled,
+  uninstalling, rm.
+- Stopping: terminate, terminates, terminated, terminating, termination, kill,
+  kills, killed, killing, shut, shuts, shutting, shutdown, shutdowns.
+- Spending: spend, spends, spending, spent, pay, pays, paid, paying, payment,
+  payments, buy, buys, buying, bought, purchase, purchases, purchased,
+  purchasing, price, prices, invoice, invoices, invoiced, invoicing, money,
+  budget, budgets, bill, bills, billed, billing, charge, charges, charged,
+  charging, subscribe, subscribes, subscribed, subscribing, subscription,
+  subscriptions, transfer, transfers, transferred, transferring, refund,
+  refunds, refunded, refunding, withdraw, withdraws, withdrawn, withdrawing.
+- Credentials: credential, credentials, password, passwords, passphrase,
+  passphrases, passkey, passkeys, secret, secrets, token, tokens, key, keys,
+  certificate, certificates, login, logins, revoke, revokes, revoked, revoking,
+  revocation.
+- Production: production, prod, deploy, deploys, deployed, deploying,
+  deployment, deployments, rollout, rollouts.
+- Release and publishing: release, releases, released, releasing, ship, ships,
+  shipped, shipping, publish, publishes, published, publishing, publication,
+  public, push, pushes, pushed, pushing.
+- Force and irreversible steps: force, forces, forced, forcing, forcibly,
+  bypass, bypasses, bypassed, bypassing, irreversible, irreversibly,
+  irrevocable, irrevocably, permanent, permanently, unrecoverable, forever.
+<!-- sensitive-words:end -->
+
+### What the page shows
+
+Card text is shown as plain text, never as HTML and never
+as a link. Control characters are cleaned as in the terminal list. Invisible
+characters that change the direction of text or hide inside a word are removed;
+joiners stay where emoji and some scripts need them. What looks like a secret is
+[redacted](#redaction), and your home directory is shown as `~`. A project whose
+history cannot be read is named. Pictures and files are not served.
+
+It shows at most 200 cards, those that need an answer first. Of each card it
+shows at most 4,000 characters of the why, 500 of every other text, and 20
+options. The page says when something was shortened or left out. `multiverse
+backlog show ID` prints the full card in a terminal, and `multiverse pickers
+--decisions` lists them all.
+
+**Platforms.** macOS and Linux. WSL is not tested. There is no native Windows
+version.
 
 ## Redaction
 

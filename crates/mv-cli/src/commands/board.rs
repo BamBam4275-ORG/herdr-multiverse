@@ -224,7 +224,7 @@ pub(crate) fn fingerprint_view(view: &BoardView) -> watch::Fingerprint {
                 item.priority,
                 item.created_order,
                 &item.role_hint,
-                item.has_human_annotation,
+                item.answered,
             )
                 .hash(&mut hasher);
             format!("{:?}", item.status).hash(&mut hasher);

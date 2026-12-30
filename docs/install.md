@@ -262,8 +262,10 @@ Reload with `herdr server reload-config` after pasting.
 `multiverse-pickers` ("Multiverse: Open pickers") focuses a pickers pane
 already open in the current workspace, or elsewhere in this session, and
 opens the `pickers` pane if none is open. A new pane prints `pickers` once,
-offers a numbered focus prompt on a tty (`Select 1-9, or q to quit`), and
-then leaves an interactive shell, even if the report fails. `--focus N` or
+adds `pickers --decisions` and a prompt on a tty, and then leaves an
+interactive shell, even if a report fails. At the prompt, `1`-`9` focuses
+that picker. The decisions are only listed: answer them in the hub pane, or the
+ordinary ones with `multiverse web`. `--focus N` or
 `--focus PANE` (from that prompt, or from `multiverse pickers --focus`)
 runs `herdr agent focus` on the chosen agent pane and never types into it.
 It never closes or kills a pane. Bind it the same way as the dashboard

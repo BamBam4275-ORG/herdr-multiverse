@@ -105,9 +105,9 @@ pub struct BacklogItemSnapshot {
     pub overdue: bool,
     pub role_hint: Option<String>,
     pub status: BacklogStatus,
-    /// Only meaningful when `status == Asked`: an `asked` item with a human
-    /// annotation reads as answered and moves to BACKLOG, not BLOCKED.
-    pub has_human_annotation: bool,
+    /// Only meaningful when `status == Asked`: how the item was answered, in
+    /// words. An `asked` item with an answer moves to BACKLOG, not BLOCKED.
+    pub answered: Option<&'static str>,
     pub elapsed_seconds: Option<u64>,
     /// Pre-formatted top-right corner clock, from `item.updated_at`.
     pub corner_clock: Option<String>,
@@ -210,11 +210,12 @@ pub fn task_card(snapshot: &DispatchedTaskSnapshot) -> Card {
 /// Build the renderable card for one backlog item. An unanswered `asked`
 /// item puts `"asked"` in the bottom-rail role slot (`board.py`'s
 /// `_backlog_card`); an answered one puts `"answered"` and sits in
-/// BACKLOG. The top-right corner is the item's `updated_at` clock, not
-/// the role word.
+/// BACKLOG. An answer from the local page says so on its own line, since a
+/// narrow card drops a long footer. The top-right corner is the item's
+/// `updated_at` clock, not the role word.
 pub fn backlog_card(item: &BacklogItemSnapshot) -> Card {
     let role = match item.status {
-        BacklogStatus::Asked if item.has_human_annotation => Some("answered".to_string()),
+        BacklogStatus::Asked if item.answered.is_some() => Some("answered".to_string()),
         BacklogStatus::Asked => Some("asked".to_string()),
         _ => item.role_hint.clone().filter(|role| !role.is_empty()),
     };
@@ -231,7 +232,10 @@ pub fn backlog_card(item: &BacklogItemSnapshot) -> Card {
         id_line: item.id.clone(),
         title: item.title.clone(),
         agent: None,
-        status_text: None,
+        status_text: item
+            .answered
+            .filter(|words| item.status == BacklogStatus::Asked && *words != "answered")
+            .map(str::to_string),
         priority: Some(item.priority),
         due_text,
         overdue: item.overdue,
@@ -239,7 +243,7 @@ pub fn backlog_card(item: &BacklogItemSnapshot) -> Card {
         corner_clock: item.corner_clock.clone(),
         corner_age: item.corner_age.clone(),
         wait_seconds: item.elapsed_seconds,
-        acknowledged: item.has_human_annotation,
+        acknowledged: item.answered.is_some(),
     }
 }
 
@@ -320,7 +324,7 @@ pub fn split_backlog(items: &[BacklogItemSnapshot]) -> (Vec<Card>, Vec<Card>) {
             BacklogStatus::Done => continue,
             BacklogStatus::Open => backlog.push(backlog_card(item)),
             BacklogStatus::Asked => {
-                if item.has_human_annotation {
+                if item.answered.is_some() {
                     backlog.push(backlog_card(item));
                 } else {
                     blocked.push(backlog_card(item));
@@ -484,7 +488,7 @@ mod tests {
             overdue: false,
             role_hint: None,
             status,
-            has_human_annotation: annotated,
+            answered: annotated.then_some("answered"),
             elapsed_seconds: None,
             corner_clock: None,
             corner_age: None,
@@ -509,6 +513,20 @@ mod tests {
     fn an_answered_asked_item_has_the_answered_footer() {
         let card = backlog_card(&backlog_item(BacklogStatus::Asked, true));
         assert_eq!(card.role.as_deref(), Some("answered"));
+    }
+
+    #[test]
+    fn an_answer_from_the_local_page_says_so_on_the_card() {
+        let mut item = backlog_item(BacklogStatus::Asked, true);
+        assert_eq!(backlog_card(&item).status_text, None);
+        item.answered = Some("answered on the local page");
+        let card = backlog_card(&item);
+        assert_eq!(card.role.as_deref(), Some("answered"));
+        assert_eq!(
+            card.status_text.as_deref(),
+            Some("answered on the local page")
+        );
+        assert_eq!(split_backlog(&[item]).1.len(), 1);
     }
 
     #[test]

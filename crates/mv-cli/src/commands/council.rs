@@ -3284,6 +3284,7 @@ pool = "codex:b"
             "ship it?",
             &["yes".to_string(), "no".to_string()],
             1,
+            false,
             "p",
             "",
             None,

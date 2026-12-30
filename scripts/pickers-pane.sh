@@ -6,12 +6,18 @@
 # pane id), never a later rescan, so a picker that opens, closes, or reorders
 # while the prompt is open cannot steal the selection. Run plugin-action as
 # a child so its managed-action exports stay there. POSIX sh.
+#
+# On a tty the open decision cards follow the pickers, to be read only. They
+# are answered through the hub, or the ordinary ones with `multiverse web`.
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
-# open-pickers.sh has already warned about a version mismatch.
+# open-pickers.sh has already warned about a version mismatch, so every call
+# below is marked as checked. Mark each call, not the shell this script leaves.
 report=$(MULTIVERSE_PLUGIN_VERSION_CHECKED=1 "$SCRIPT_DIR/plugin-action.sh" pickers) || :
 [ -n "$report" ] && printf '%s\n' "$report"
 if [ -t 0 ]; then
-    printf 'Select 1-9, or q to quit: ' >&2
+    decisions=$(MULTIVERSE_PLUGIN_VERSION_CHECKED=1 "$SCRIPT_DIR/plugin-action.sh" pickers --decisions) || :
+    [ -n "$decisions" ] && printf '%s\n' "$decisions"
+    printf 'Select 1-9 to focus a picker, or q to quit: ' >&2
     IFS= read -r choice || choice=
     case "$choice" in
         q|Q|'') ;;

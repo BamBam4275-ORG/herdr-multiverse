@@ -670,13 +670,116 @@ fn send_ask_alert(
     messages
 }
 
+/// Whether `from` may write to `to`. Pairing first, then the directory: a
+/// sender without permission must not learn whether the recipient path exists
+/// (`activity.py:1780-1804`).
+fn check_recipient(
+    config: &mv_config::load::Config,
+    from: &str,
+    to: &str,
+    to_root: &std::path::Path,
+) -> Result<(), Failure> {
+    if !may_send(config, from, to) {
+        return Err(fail(ActivityError::NotPermitted {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        }));
+    }
+    if !to_root.exists() {
+        return Err(fail(ActivityError::RecipientDirectoryMissing {
+            name: to.to_owned(),
+        }));
+    }
+    Ok(())
+}
+
+/// The write behind `activity send`: one message to `to`, signed as the
+/// claimed Nexus session when this is one ([`open_project_log`]).
+fn post(
+    config: &mv_config::load::Config,
+    from: &str,
+    to: &str,
+    to_root: &std::path::Path,
+    id: &str,
+    body: &str,
+    ask: bool,
+) -> Result<SendOutcome, Failure> {
+    check_recipient(config, from, to, to_root)?;
+    activity::send_message(
+        &open_project_log(config, to, to_root),
+        id,
+        from,
+        to,
+        body,
+        ask,
+        None,
+        true,
+        &redact,
+    )
+    .map_err(fail)
+}
+
+/// Proof that this process belongs to the hub's own claimed session: it runs
+/// in the hub's directory and holds the token of its current claim, which is
+/// what makes its mail `verified`.
+pub(crate) struct HubSession {
+    /// When the claim was made; every session has its own.
+    started_at: String,
+}
+
+impl HubSession {
+    pub(crate) fn current(args: &ArgMatches) -> Result<Self, Failure> {
+        let (from, root) = current_project(args)?;
+        let token = std::env::var(mv_state::nexus_claim::TOKEN_ENV).ok();
+        let is_hub =
+            is_hub_inbox(&from) && mv_state::nexus_claim::verified(&root, token.as_deref());
+        let claim = mv_state::nexus_claim::read(&root).ok().flatten();
+        claim
+            .filter(|_| is_hub)
+            .map(|claim| Self {
+                started_at: claim.started_at,
+            })
+            .ok_or_else(|| {
+                Failure::Operation(
+                    "only the hub's own claimed session may do this; nothing was sent. \
+                     Run it in the hub's pane."
+                        .into(),
+                )
+            })
+    }
+
+    /// Send `to` a plain message, as `activity send` does. `subject` names
+    /// what is sent, and a session sends the same one once: the message id
+    /// comes from both, so a session that takes over can still send what the
+    /// last one could not.
+    pub(crate) fn send(
+        &self,
+        config: &mv_config::load::Config,
+        to: &str,
+        to_root: &std::path::Path,
+        subject: &str,
+        body: &str,
+    ) -> Result<SendOutcome, Failure> {
+        let id = format!("{subject}\n{}", self.started_at);
+        let id = mv_state::nudge_memory::fingerprint(&id);
+        post(
+            config,
+            activity::HUB_PROJECT_NAME,
+            to,
+            to_root,
+            &id,
+            body,
+            false,
+        )
+    }
+}
+
 fn send(args: &ArgMatches) -> Result<(), Failure> {
     let to = args.get_one::<String>("project").expect("required");
     let body = args.get_one::<String>("message").expect("required");
     let (from, from_root) = current_project(args)?;
     let config = load_activity_config(args)?;
     let to_root = project_root_for_activity(&config, to)?;
-    let permitted = may_send(&config, &from, to);
     let id = args
         .get_one::<String>("id")
         .cloned()
@@ -750,22 +853,8 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
         }
     }
 
-    // Pairing first, then the directory: a sender without permission
-    // must not learn whether the recipient path exists
-    // (`activity.py:1780-1804`).
-    if !permitted {
-        return Err(fail(ActivityError::NotPermitted {
-            from: from.clone(),
-            to: to.clone(),
-        }));
-    }
-    if !to_root.exists() {
-        return Err(fail(ActivityError::RecipientDirectoryMissing {
-            name: to.clone(),
-        }));
-    }
-
     if let Some(ask_message) = linked_ask {
+        check_recipient(&config, &from, to, &to_root)?;
         let asker_log = open_project_log(&config, to, &to_root);
         activity::reply(
             &own_log,
@@ -774,27 +863,14 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
             &id,
             body,
             None,
-            permitted,
+            true,
             &redact,
         )
         .map_err(fail)?;
         println!("sent to {}.", sanitize_field(to));
         println!("  linked as reply to #{}.", ask_message.seq);
     } else {
-        let recipient_log = open_project_log(&config, to, &to_root);
-        let outcome = activity::send_message(
-            &recipient_log,
-            &id,
-            &from,
-            to,
-            body,
-            ask,
-            None,
-            permitted,
-            &redact,
-        )
-        .map_err(fail)?;
-        match outcome {
+        match post(&config, &from, to, &to_root, &id, body, ask)? {
             SendOutcome::Sent { .. } => {
                 println!("sent to {}.", sanitize_field(to));
                 if ask {

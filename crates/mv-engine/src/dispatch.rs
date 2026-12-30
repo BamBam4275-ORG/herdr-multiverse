@@ -2195,10 +2195,11 @@ pub fn recent_reviewer_dispatch_count(
         .count())
 }
 
-/// Backlog items in `project_root` a human answered but nobody closed yet —
+/// Backlog items in `project_root` that were answered but nobody closed yet —
 /// Python's `dispatch._unclosed_answered_items` (`dispatch.py:394-407`):
-/// `state == "asked"` with at least one annotation recorded `by == "human"`.
-/// An item merely `asked`, with no human annotation yet, is excluded on
+/// `state == "asked"` with at least one annotation recorded `by == "human"`,
+/// or an answer from the local page, since the card was last reopened.
+/// An item merely `asked`, with no answer yet, is excluded on
 /// purpose (matching Python's own docstring) — it is waiting on the human's
 /// own response time, not the project's, and blocking dispatch on it would
 /// punish the project for that wait.
@@ -2207,7 +2208,7 @@ pub fn unclosed_answered_items(
 ) -> Result<Vec<mv_state::backlog::BacklogItem>, DispatchError> {
     Ok(mv_state::backlog::read_items_checked(project_root, false)?
         .into_iter()
-        .filter(|item| item.state == "asked" && mv_state::backlog::has_human_annotation(item))
+        .filter(|item| item.state == "asked" && mv_state::backlog::answered(item).is_some())
         .collect())
 }
 
