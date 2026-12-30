@@ -2014,6 +2014,7 @@ fn auto_reconcile_unrecorded(
             },
             &mut cached,
             &mut entry.tasks,
+            |_, _| true,
         );
     }
 }

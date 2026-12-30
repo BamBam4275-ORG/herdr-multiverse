@@ -279,3 +279,46 @@ fn into_dry_run_leaves_terminal_pane_open() {
     assert_code(&fixture.dispatch(&["--dry-run"]), 0);
     assert!(fixture.closes().is_empty());
 }
+
+/// Drop the final input-line guard and --into discards the draft. Keep a
+/// cached verdict and the second dispatch never reclaims the cleared pane.
+#[test]
+fn into_keeps_a_finished_draft_then_reclaims_it_once_cleared() {
+    for text in ["half a follow-up", "", "\u{1b}[2mTry another task\u{1b}[0m"] {
+        let fixture = Fixture::new(Some("done"), "done", true);
+        let state_path = fixture.sandbox.root.join("fake-herdr.json");
+        let set_screen = |text: &str| {
+            let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+            let screen =
+                format!("Completed.\n\n› {text}\n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n");
+            state["text"][&fixture.pane] = screen.into();
+            fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        };
+        set_screen(text);
+        let output = fixture.dispatch(&["--yes"]);
+        if text == "half a follow-up" {
+            assert!(
+                !output.status.success(),
+                "the same lane cannot be reused while its draft remains"
+            );
+            assert!(fixture.closes().is_empty(), "a draft must keep its pane");
+            let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+            assert!(
+                state["text"][&fixture.pane]
+                    .as_str()
+                    .unwrap()
+                    .contains(text),
+                "draft must survive"
+            );
+            set_screen("");
+            assert_code(&fixture.dispatch(&["--yes"]), 0);
+        } else {
+            assert_code(&output, 0);
+        }
+        assert_eq!(
+            fixture.closes(),
+            [fixture.pane.as_str()],
+            "cleared and vendor-only boxes must release the lane"
+        );
+    }
+}

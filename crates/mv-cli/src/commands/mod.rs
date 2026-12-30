@@ -32,6 +32,7 @@ mod new;
 mod notify;
 mod onboard;
 mod pickers;
+mod plugin;
 mod presence;
 mod projects;
 mod queue;
@@ -639,6 +640,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "directives" => directives::run(args),
         "workers" => workers::run(args),
         "pickers" => pickers::run(args),
+        "plugin" => plugin::run(args),
         "web" => web::run(args),
         "queue" => queue::run(args),
         "grant" => grant::run(args),

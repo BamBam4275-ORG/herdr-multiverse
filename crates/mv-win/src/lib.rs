@@ -44,6 +44,8 @@ pub use private::{
     WriteAccessFacts,
 };
 #[cfg(windows)]
+pub use process::{environment_name_eq, environment_name_has_prefix};
+#[cfg(windows)]
 pub use process::{spawn_apart, spawn_with_own_streams, JobChild, Pipes};
 #[cfg(windows)]
 pub use rename::{create_unpublished_file, NameHandle};

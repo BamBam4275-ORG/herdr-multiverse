@@ -90,14 +90,21 @@ fn execute(argv: Vec<OsString>) -> Output {
     }
 }
 
-fn main() -> ExitCode {
-    let output = execute(std::env::args_os().collect());
+/// Runs one complete command line, prints its result and returns the exit
+/// code. `commands::plugin` uses it for the command inside `plugin action`,
+/// so that one parses, refuses and prints as if it had been started alone.
+fn run_and_print(argv: Vec<OsString>) -> u8 {
+    let output = execute(argv);
     if output.stderr {
         eprint!("{}", output.text);
     } else {
         print!("{}", output.text);
     }
-    ExitCode::from(output.code)
+    output.code
+}
+
+fn main() -> ExitCode {
+    ExitCode::from(run_and_print(std::env::args_os().collect()))
 }
 
 #[cfg(test)]

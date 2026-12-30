@@ -5756,12 +5756,11 @@ impl Engine for RealEngine {
                     let status = status.ok_or_else(|| runner::no_status_reason(&dispatched));
                     // Python `runner.py:2906-2907`: `close_pane_when_done`
                     // defaults true and no caller turns it off, so a `--wait`
-                    // that settles with a usable `done` result always closes
-                    // the agent's pane and tidies the row behind it, rather
-                    // than leaving a finished pane open until a later `tasks
-                    // --reclaimable` sweeps it up.
+                    // that settles with a usable `done` result attempts pane
+                    // teardown. Background work or a draft keeps it for a
+                    // later reclaim without changing the successful outcome.
                     if status == Ok(mv_state::tasks::TaskStatus::Done) {
-                        runner::teardown(&mut herdr, &dispatched.pane, &current_pane);
+                        runner::teardown(&mut herdr, &dispatched, &current_pane);
                     }
                     let tree_after = tree_state(&store.project_root);
                     let violations = scope_violations(
@@ -8865,14 +8864,6 @@ fn reclaim_stale_panes(
         if !still_its_own(candidate, &live_now) {
             continue;
         }
-        match reclaim_shell_check(root, config, &tasks, candidate, agents) {
-            ReclaimShellCheck::Clear => {}
-            ReclaimShellCheck::WaitingOnShell | ReclaimShellCheck::WaitingOnTask => {
-                kept_waiting += 1;
-                continue;
-            }
-            ReclaimShellCheck::Unreadable | ReclaimShellCheck::HeldText => continue,
-        }
         // Card `20261225-b-e067c8`: this pass runs without `dispatch.lock`,
         // so another dispatch may have closed this pane, and a new agent
         // taken its reusable id, since `live_now` was read. Ask again.
@@ -8882,48 +8873,35 @@ fn reclaim_stale_panes(
         {
             continue;
         }
-        // Read last, right before the close: somebody may have started
-        // typing since the first look.
-        let typing = tasks
-            .iter()
-            .find(|task| task.task_id == candidate.task_id)
-            .is_some_and(|task| {
-                holds_unsent_text(root, Some(config), task, &candidate.pane, true, agents)
-            });
-        if !typing && agents.close(&candidate.pane) {
+        // One styled read, after the last identity check, answers both questions.
+        let check = reclaim_shell_check(root, Some(config), &tasks, candidate, agents);
+        if let Some(reason) = check.kept_because() {
+            eprintln!(
+                "  kept {} (pane={}): {reason}",
+                candidate.task_id, candidate.pane
+            );
+            if matches!(
+                check,
+                ReclaimShellCheck::WaitingOnShell | ReclaimShellCheck::WaitingOnTask
+            ) {
+                kept_waiting += 1;
+            }
+            continue;
+        }
+        if agents.close(&candidate.pane) {
             reclaimed += 1;
         }
     }
     (reclaimed, kept_waiting)
 }
 
-/// [`reclaim_shell_check`]'s verdict on one reclaim candidate's pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReclaimShellCheck {
-    /// Nothing in the pane says a background job is still running (or the
-    /// seat is neither Claude nor Antigravity).
-    Clear,
-    /// The pane's footer still shows a running shell or monitor
-    /// ([`mv_engine::sweep_nudges::waiting_on_shell`]): keep it open.
-    WaitingOnShell,
-    /// An Antigravity pane still shows a running background task: keep it open.
-    WaitingOnTask,
-    /// A Claude or Antigravity pane whose text could not be read, so running
-    /// background work cannot be ruled out: keep it open too.
-    Unreadable,
-    /// The task failed to start, and there is or may be a person's text in
-    /// the pane's input line ([`holds_unsent_text`]): keep it open.
-    HeldText,
-}
+pub(super) use mv_engine::input_line::FinishedPaneCheck as ReclaimShellCheck;
 
-/// Whether the pane `task` left open when it failed to start has to stay open
-/// for text in its input line, asked right before an automatic close. A task
-/// whose brief was held back for such text keeps its pane until that line is
-/// known to be empty ([`mv_engine::input_line::held_pane_is_free`]); any other
-/// failed start only while there is a person's text in it
-/// ([`mv_engine::input_line::failed_start_pane_is_free`]). `false` for a task
-/// that did start, without a Herdr call. `occupied` is whether Herdr lists an
-/// agent in the pane.
+/// Whether an automatic close must keep `task`'s pane for a person's text.
+/// Held briefs require a known empty box; finished runs and other failed
+/// starts use [`mv_engine::input_line::failed_start_pane_is_free`], which
+/// permits an unreadable box or failed read. `occupied` says whether Herdr
+/// lists an agent in the pane. Ask once, immediately before closing.
 pub(super) fn holds_unsent_text(
     root: &Path,
     config: Option<&Config>,
@@ -8932,9 +8910,6 @@ pub(super) fn holds_unsent_text(
     occupied: bool,
     agents: &mut impl mv_state::tasks::AgentPanes,
 ) -> bool {
-    if !task.failed_to_start() {
-        return false;
-    }
     let kind = super::sweep::account_kind(config, task.account.as_deref());
     let styled = agents.read_styled(pane);
     if task.brief_held {
@@ -8953,44 +8928,70 @@ pub(super) fn holds_unsent_text(
     !mv_engine::input_line::failed_start_pane_is_free(styled.as_deref(), kind, &briefs)
 }
 
-/// Whether a recorded reclaim candidate's pane is still waiting on work it
-/// started. A recorded lane can have finished its result while its suite is
-/// still running, and Herdr reports that pane idle/done like a finished one.
-/// Claude and Antigravity panes are read; other kinds are clear without a
-/// Herdr call, except one of a task that failed to start
-/// ([`holds_unsent_text`]). Shared by pre-dispatch reclaim and
-/// `tasks --reclaimable`.
+pub(super) use mv_engine::input_line::HELD_TEXT_REASON;
+
+/// Read last and explain a finished pane kept for background work or its input
+/// line. Keeping a pane is normal and does not refuse a dispatch elsewhere.
+pub(super) fn pane_may_close(
+    root: &Path,
+    config: Option<&Config>,
+    task: &mv_state::tasks::SweepTask,
+    pane: &str,
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> bool {
+    let check = finished_pane_check(root, config, task, pane, true, agents);
+    if let Some(reason) = check.kept_because() {
+        eprintln!("  kept {} (pane={pane}): {reason}", task.task_id);
+        return false;
+    }
+    true
+}
+
+/// Both finished-pane close questions, using a single styled read.
+fn finished_pane_check(
+    root: &Path,
+    config: Option<&Config>,
+    task: &mv_state::tasks::SweepTask,
+    pane: &str,
+    occupied: bool,
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> ReclaimShellCheck {
+    let kind = super::sweep::account_kind(config, task.account.as_deref());
+    let styled = agents.read_styled(pane);
+    let state = root.join(".multiverse");
+    let lane = state
+        .join("worktrees")
+        .join(mv_state::tasks::lane_task_id(task))
+        .join(".multiverse");
+    let briefs = [state, lane].map(|state| {
+        mv_engine::sweep_nudges::dispatch_brief_prompt(
+            &state.join("tasks").join(&task.task_id).join("brief.md"),
+        )
+    });
+    mv_engine::input_line::finished_pane_check(
+        styled.as_deref(),
+        kind,
+        &briefs,
+        task.brief_held,
+        occupied,
+    )
+}
+
+/// The reclaim candidate adapter for the shared finished-pane check. Call only
+/// for an otherwise closable pane, after the final identity/readiness check.
 pub(super) fn reclaim_shell_check(
     root: &Path,
-    config: &Config,
+    config: Option<&Config>,
     tasks: &[mv_state::tasks::SweepTask],
     candidate: &mv_state::tasks::ReclaimCandidate,
     agents: &mut impl mv_state::tasks::AgentPanes,
 ) -> ReclaimShellCheck {
-    let task = tasks.iter().find(|task| task.task_id == candidate.task_id);
-    if task.is_some_and(|task| {
-        holds_unsent_text(root, Some(config), task, &candidate.pane, true, agents)
-    }) {
-        return ReclaimShellCheck::HeldText;
-    }
-    let kind = task
-        .and_then(|task| task.account.as_deref())
-        .and_then(|account| config.accounts.get(account))
-        .map(|account| account.kind.as_str());
-    let Some(kind @ ("claude" | "antigravity")) = kind else {
-        return ReclaimShellCheck::Clear;
-    };
-    match agents.read_visible(&candidate.pane) {
-        Some(text) if engine_dispatch::pane_busy_with_background_work(kind, &text) => {
-            if kind == "antigravity" {
-                ReclaimShellCheck::WaitingOnTask
-            } else {
-                ReclaimShellCheck::WaitingOnShell
-            }
-        }
-        Some(_) => ReclaimShellCheck::Clear,
-        None => ReclaimShellCheck::Unreadable,
-    }
+    tasks
+        .iter()
+        .find(|task| task.task_id == candidate.task_id)
+        .map_or(ReclaimShellCheck::Clear, |task| {
+            finished_pane_check(root, config, task, &candidate.pane, true, agents)
+        })
 }
 
 /// `{account name: minutes}` for every account with its own
@@ -9054,6 +9055,7 @@ fn reconcile_and_reclaim_fleet(
             require_live: true,
         },
         agents,
+        |_, _| true,
     );
     let (reclaimed, kept_waiting) = reclaim_stale_panes(config, dispatching_root, agents);
     // Python `cli.py:3669-3692`: reconciled, then reclaimed, then
@@ -9286,8 +9288,8 @@ fn queued_retry_base(task_id: &str) -> &str {
 /// not have, since a test passing against an imagined flag proves nothing
 /// about the real binary.
 ///
-/// A predecessor that failed to start and has a person's text in its pane's
-/// input line, or whose brief was held back for such text and whose agent is
+/// A predecessor with a person's text in its pane's input line, or whose
+/// brief was held back for such text and whose agent is
 /// working on it ([`OriginalPane::Held`]), is neither closed nor a reason to
 /// refuse: it is not on the task. `config` gives the kind of its account.
 fn supersede_collision_predecessor(
@@ -9301,28 +9303,28 @@ fn supersede_collision_predecessor(
     let Some(nearest) = predecessor_ids.first() else {
         return Ok(None);
     };
-    let originals = probe_retry_originals(config, root, task_id, &predecessor_ids, agents)?;
+    let originals = probe_retry_originals(root, task_id, &predecessor_ids, agents)?;
     let mut retry = None;
     for (original, occupancy) in &originals {
         let outcome = original_outcome(root, original);
         let pane = original.pane.as_deref().unwrap_or("");
         let gone = || format!("its pane {pane} was already gone");
         let closed = || format!("its pane {pane} was closed first");
+        let close_fate = |result| match result {
+            OriginalClose::Closed => closed(),
+            OriginalClose::Gone => gone(),
+            OriginalClose::Held => format!("its pane {pane} was left open for whoever is using it"),
+        };
         let fate = match occupancy {
             OriginalPane::Never => "it never had a pane".to_string(),
             OriginalPane::Reused => gone(),
             OriginalPane::Held => format!("its pane {pane} was left open for whoever is using it"),
-            OriginalPane::Idle(agent) => {
-                close_idle_original(config, root, task_id, original, agent, agents)?;
-                closed()
-            }
-            OriginalPane::NoAgent => {
-                if close_dead_original(config, root, task_id, original, pane, agents)? {
-                    closed()
-                } else {
-                    gone()
-                }
-            }
+            OriginalPane::Idle(agent) => close_fate(close_idle_original(
+                config, root, task_id, original, agent, agents,
+            )?),
+            OriginalPane::NoAgent => close_fate(close_dead_original(
+                config, root, task_id, original, pane, agents,
+            )?),
         };
         retry.get_or_insert_with(|| RetryRecord {
             of: original.task_id.clone(),
@@ -9355,9 +9357,8 @@ enum OriginalPane {
     Idle(mv_state::tasks::LiveAgentStatus),
     /// Herdr lists no agent there. The pane itself may still be open.
     NoAgent,
-    /// The run failed to start and there is a person's text in the pane's
-    /// input line, or its brief was held back for such text and the pane's
-    /// agent is busy with it.
+    /// Its brief was held back for a person's text and the pane's agent
+    /// is busy with it. Idle panes get their one input-line read later.
     Held,
 }
 
@@ -9390,7 +9391,6 @@ fn label_ends_with_task(label: Option<&str>, task_id: &str) -> bool {
 /// adopted ([`mv_state::tasks::adopt_failed_start`], the check `tasks` and
 /// `sweep` make): it is recorded as started, and the retry is refused.
 fn probe_retry_originals(
-    config: Option<&Config>,
     root: &Path,
     task_id: &str,
     predecessor_ids: &[String],
@@ -9470,19 +9470,7 @@ fn probe_retry_originals(
             continue;
         };
         let Some(occupant) = live.iter().find(|agent| agent.pane_id == pane) else {
-            let held = task.failed_to_start()
-                && matches!(
-                    agents.probe_pane(&pane),
-                    mv_state::tasks::PaneProbe::Open { label }
-                        if label_ends_with_task(label.as_deref(), id)
-                )
-                && holds_unsent_text(root, config, task, &pane, false, agents);
-            let occupancy = if held {
-                OriginalPane::Held
-            } else {
-                OriginalPane::NoAgent
-            };
-            originals.push((task.clone(), occupancy));
+            originals.push((task.clone(), OriginalPane::NoAgent));
             continue;
         };
         let name = occupant.name.as_deref().unwrap_or("");
@@ -9497,10 +9485,7 @@ fn probe_retry_originals(
         // An agent that is busy after an ordinary failed start may be on the
         // brief: that refuses the retry below, whatever its input line holds.
         let ready = ready_for_input(occupant);
-        if (task.brief_held && !ready)
-            || ((task.brief_held || (same_name && ready))
-                && holds_unsent_text(root, config, task, &pane, true, agents))
-        {
+        if task.brief_held && !ready {
             originals.push((task.clone(), OriginalPane::Held));
             continue;
         }
@@ -9663,6 +9648,14 @@ fn record_original_superseded(
     )))
 }
 
+/// The close decision for an earlier run's pane. A draft or background work
+/// keeps it without refusing a retry elsewhere or recording it as superseded.
+enum OriginalClose {
+    Closed,
+    Gone,
+    Held,
+}
+
 /// Close an earlier run's pane and wait until Herdr no longer lists it. The
 /// retry must not start on the strength of the close call alone.
 fn close_original_pane(
@@ -9694,7 +9687,8 @@ fn close_original_pane(
 }
 
 /// Close the pane of an earlier run that has no agent in it, if it is still
-/// open and still labelled for that run. `false` means it was already gone.
+/// open and still labelled for that run. A held draft permits a separate
+/// retry while keeping this pane and its outcome unchanged.
 fn close_dead_original(
     config: Option<&Config>,
     root: &Path,
@@ -9702,9 +9696,9 @@ fn close_dead_original(
     original: &mv_state::tasks::SweepTask,
     pane: &str,
     agents: &mut impl mv_state::tasks::AgentPanes,
-) -> Result<bool, RunnerError> {
+) -> Result<OriginalClose, RunnerError> {
     match agents.probe_pane(pane) {
-        mv_state::tasks::PaneProbe::Gone => return Ok(false),
+        mv_state::tasks::PaneProbe::Gone => return Ok(OriginalClose::Gone),
         mv_state::tasks::PaneProbe::Unknown => {
             return Err(retry_refused(
                 task_id,
@@ -9719,7 +9713,7 @@ fn close_dead_original(
         // is somebody else's pane under a recycled id.
         mv_state::tasks::PaneProbe::Open { label } => {
             if !label_ends_with_task(label.as_deref(), &original.task_id) {
-                return Ok(false);
+                return Ok(OriginalClose::Gone);
             }
         }
     }
@@ -9730,14 +9724,32 @@ fn close_dead_original(
     let still_empty = agents
         .list_checked()
         .is_some_and(|live| !live.iter().any(|agent| agent.pane_id == pane));
-    if !still_empty || holds_unsent_text(root, config, original, pane, false, agents) {
+    if !still_empty {
         return Err(original_changed(task_id, original));
+    }
+    // A failed start without an agent keeps its existing draft-only rule.
+    // A finished pane can still show running work after its agent disappears.
+    let check = if original.failed_to_start()
+        && original.status != Some(mv_state::tasks::TaskStatus::Done)
+        && original.file_status != Some(mv_state::tasks::TaskStatus::Done)
+    {
+        if holds_unsent_text(root, config, original, pane, false, agents) {
+            ReclaimShellCheck::HeldText
+        } else {
+            ReclaimShellCheck::Clear
+        }
+    } else {
+        finished_pane_check(root, config, original, pane, false, agents)
+    };
+    if let Some(reason) = check.kept_because() {
+        eprintln!("  kept {} (pane={pane}): {reason}", original.task_id);
+        return Ok(OriginalClose::Held);
     }
     if !original.recorded {
         record_original_superseded(root, task_id, original)?;
     }
     close_original_pane(task_id, &original.task_id, pane, agents)?;
-    Ok(true)
+    Ok(OriginalClose::Closed)
 }
 
 /// An earlier run's pane no longer looks as it did at the first probe.
@@ -9762,7 +9774,7 @@ fn close_idle_original(
     predecessor: &mv_state::tasks::SweepTask,
     live_agent: &mv_state::tasks::LiveAgentStatus,
     agents: &mut impl mv_state::tasks::AgentPanes,
-) -> Result<(), RunnerError> {
+) -> Result<OriginalClose, RunnerError> {
     // Card 20261105-b-bfc75b: pane id + agent name read from one `list`/
     // `list_checked` snapshot is not durable identity across time — a
     // pane id is reusable, and (same role/seat) an agent name is
@@ -9856,8 +9868,8 @@ fn close_idle_original(
     }
     // Somebody may have started typing there again.
     let pane = &live_agent.pane_id;
-    if holds_unsent_text(root, config, predecessor, pane, true, agents) {
-        return Err(original_changed(task_id, predecessor));
+    if !pane_may_close(root, config, predecessor, pane, agents) {
+        return Ok(OriginalClose::Held);
     }
 
     let reason = format!(
@@ -9896,7 +9908,8 @@ fn close_idle_original(
         record_original_superseded(root, task_id, predecessor)?;
     }
 
-    close_original_pane(task_id, &predecessor.task_id, &live_agent.pane_id, agents)
+    close_original_pane(task_id, &predecessor.task_id, &live_agent.pane_id, agents)?;
+    Ok(OriginalClose::Closed)
 }
 
 /// Adoption first verifies the lane's registration, then asks this observer
@@ -9921,8 +9934,18 @@ impl mv_state::worktrees::LaneObserver for ReclaimingLaneObserver<'_> {
             &lane.task,
             &mut agents,
             |candidate, agents| {
-                reclaim_shell_check(self.project, self.config, &tasks, candidate, agents)
-                    == ReclaimShellCheck::Clear
+                tasks
+                    .iter()
+                    .find(|task| task.task_id == candidate.task_id)
+                    .is_some_and(|task| {
+                        pane_may_close(
+                            self.project,
+                            Some(self.config),
+                            task,
+                            &candidate.pane,
+                            agents,
+                        )
+                    })
             },
         )
         .map_err(mv_state::worktrees::WorktreeError::Refused)?;
@@ -10110,7 +10133,6 @@ impl RealDispatchStore {
                     if !ids.is_empty() {
                         let mut agents = mv_state::tasks::HerdrAgents;
                         probe_retry_originals(
-                            Some(&self.config),
                             &self.project_root,
                             &self.task_id,
                             &ids,
@@ -12926,9 +12948,8 @@ mod tests {
         load::load_config_str(&toml, &root.join("config.toml")).unwrap()
     }
 
-    /// Card `20261230-b-e5d490`. Drop the `HeldText` answer from
-    /// `reclaim_shell_check` and the next dispatch closes the pane with the
-    /// person's text in it.
+    /// Drop the final input-line guard in `reclaim_stale_panes` and the
+    /// next dispatch closes the pane with the person's text in it.
     #[test]
     fn reclaim_stale_panes_keeps_a_held_pane_until_its_input_line_is_empty() {
         const TASK: &str = "20260101-scout-aaaaaa";
@@ -13229,7 +13250,7 @@ mod tests {
     /// and reported as kept
     /// waiting-on-shell; the same pane with the footer gone is closed, and
     /// a Claude pane whose text cannot be read is kept (fail closed).
-    /// Revert check: drop the [`reclaim_shell_check`] match in
+    /// Revert check: drop the [`reclaim_shell_check`] keep in
     /// [`reclaim_stale_panes`] and the first case closes `w1:p1`.
     #[test]
     fn reclaim_stale_panes_keeps_panes_still_waiting_on_background_work() {
@@ -15715,6 +15736,7 @@ review_scope = "repo"
                 require_live: true,
             },
             &mut agents,
+            |_, _| true,
         );
         assert_eq!(outcome.adopted, [task]);
         assert_eq!(
@@ -16201,6 +16223,7 @@ review_scope = "repo"
                         require_live: false,
                     },
                     &mut mv_state::tasks::HerdrAgents,
+                    |_, _| true,
                 );
                 assert_eq!(outcome.recorded, [lane], "{placement}, {body}");
                 store
@@ -20848,6 +20871,7 @@ review_scope = "repo"
         unreachable: bool,
         /// The styled screen of every pane.
         styled: Option<String>,
+        styled_reads: usize,
     }
 
     impl FakeLiveAgents {
@@ -20866,6 +20890,7 @@ review_scope = "repo"
                 empty_panes: Vec::new(),
                 unreachable: false,
                 styled: None,
+                styled_reads: 0,
             }
         }
 
@@ -20958,6 +20983,7 @@ review_scope = "repo"
         }
 
         fn read_styled(&mut self, _pane_id: &str) -> Option<String> {
+            self.styled_reads += 1;
             self.styled.clone()
         }
 
@@ -22156,6 +22182,44 @@ review_scope = "repo"
         assert_eq!(log_text(root), before, "its failure is already on record");
     }
 
+    /// An ended agent can leave a shell in its terminal. Removing the shared
+    /// check from close_dead_original closes that work; an unconditional keep
+    /// prevents cleanup once the footer clears. Neither pass rewrites history.
+    #[test]
+    fn a_finished_original_without_an_agent_keeps_its_running_shell() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let mut config = held_original(root, ORIGINAL);
+        config.accounts.get_mut("seat").unwrap().kind = "claude".into();
+        let mut original = mv_state::tasks::sweep_tasks(root).pop().unwrap();
+        original.brief_held = false;
+        original.outcome_state = Some("done".into());
+        original.status = Some(mv_state::tasks::TaskStatus::Done);
+        original.file_status = Some(mv_state::tasks::TaskStatus::Done);
+        let before = log_text(root);
+        let running = include_str!(
+            "../../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt"
+        );
+        let mut agents = FakeLiveAgents::new(Vec::new())
+            .with_empty_pane("w1:p1", Some(&format!("scout {ORIGINAL}")));
+        agents.styled = Some(running.to_owned());
+        assert!(matches!(
+            close_dead_original(Some(&config), root, RETRY, &original, "w1:p1", &mut agents)
+                .unwrap(),
+            OriginalClose::Held
+        ));
+        assert!(agents.closed.is_empty());
+        assert_eq!(log_text(root), before);
+        agents.styled = Some(running.replace(" · 1 shell", ""));
+        assert!(matches!(
+            close_dead_original(Some(&config), root, RETRY, &original, "w1:p1", &mut agents)
+                .unwrap(),
+            OriginalClose::Closed
+        ));
+        assert_eq!(agents.closed, ["w1:p1"]);
+        assert_eq!(log_text(root), before);
+    }
+
     /// Card `20261230-b-e5d490`: "dispatch again" is what the operator was
     /// told to do. Drop the `OriginalPane::Held` arms from
     /// `probe_retry_originals` and the retry closes the pane with the text in
@@ -22255,6 +22319,98 @@ review_scope = "repo"
         .unwrap_err();
         assert!(error.to_string().contains("is still in pane"), "{error}");
         assert!(agents.closed.is_empty());
+    }
+
+    /// Drop the late guard in either close helper and a finished original's
+    /// draft is discarded. Treat a keep as an error and a separate retry is
+    /// refused; read during discovery too and `styled_reads` becomes two.
+    #[test]
+    fn a_retry_keeps_a_finished_originals_draft_without_refusing_its_new_lane() {
+        for occupied in [true, false] {
+            for text in [
+                "a follow-up draft",
+                "",
+                "\u{1b}[2mTry another task\u{1b}[0m",
+                "own brief",
+            ] {
+                let dir = mv_core::test_support::private_tempdir();
+                let root = dir.path();
+                let config = failed_original(root, ORIGINAL, "start-error");
+                write_routing_log(root, &format!(
+                    "2026-01-01T00:00:00Z\tevent=dispatch\ttask={ORIGINAL}\trole=scout\taccount=seat\tagent=a1\n\
+                     2026-01-01T00:01:00Z\tevent=started\ttask={ORIGINAL}\tpane=w1:p1\n\
+                     2026-01-01T00:05:00Z\tevent=result\ttask={ORIGINAL}\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n"
+                ));
+                let before = log_text(root);
+                let label = format!("scout {ORIGINAL}");
+                let mut agents = if occupied {
+                    FakeLiveAgents::new(vec![original_agent(AgentState::Idle)]).with_label(&label)
+                } else {
+                    FakeLiveAgents::new(Vec::new()).with_empty_pane("w1:p1", Some(&label))
+                };
+                let brief = mv_engine::sweep_nudges::dispatch_brief_prompt(
+                    &root
+                        .join(".multiverse/tasks")
+                        .join(ORIGINAL)
+                        .join("brief.md"),
+                );
+                let text = if text == "own brief" {
+                    brief.as_str()
+                } else {
+                    text
+                };
+                let screen = format!(
+                    "Completed.\n\n› {text}\n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n"
+                );
+                agents.styled = Some(screen.clone());
+                let retry = super::supersede_collision_predecessor(
+                    Some(&config),
+                    root,
+                    RETRY,
+                    ORIGINAL,
+                    &mut agents,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    agents.styled_reads, 1,
+                    "occupied: {occupied}, text: {text:?}"
+                );
+                if text == "a follow-up draft" {
+                    assert!(
+                        agents.closed.is_empty(),
+                        "draft must keep the finished pane"
+                    );
+                    assert_eq!(
+                        agents.styled.as_deref(),
+                        Some(screen.as_str()),
+                        "draft must survive"
+                    );
+                    assert!(retry.reason.contains("was left open"), "{retry:?}");
+                    assert_eq!(
+                        log_text(root),
+                        before,
+                        "a held pane must not be recorded as closed"
+                    );
+                    agents.styled = Some(EMPTY_BOX.to_string());
+                    agents.styled_reads = 0;
+                    super::supersede_collision_predecessor(
+                        Some(&config),
+                        root,
+                        RETRY,
+                        ORIGINAL,
+                        &mut agents,
+                    )
+                    .unwrap();
+                    assert_eq!(agents.styled_reads, 1, "next pass must look again");
+                }
+                assert_eq!(
+                    agents.closed,
+                    ["w1:p1"],
+                    "empty, grey, own brief and cleared boxes must close"
+                );
+            }
+        }
     }
 
     /// An original that never got an outcome is recorded before its pane is

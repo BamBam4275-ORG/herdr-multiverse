@@ -1,6 +1,6 @@
 {
   "id": "sweep-reclaim-closes-clean-pane",
-  "description": "`multiverse sweep` (cli.py cmd_sweep/_sweep -> _reconcile_and_reclaim -> runner.reclaimable_panes) closes a RECORDED task's still-open pane: outcome already on record, a pane id recorded, the lane clean (branch=main, no worktree to dirty \u2014 a role that never gets a lane reads clean per reclaimable_panes condition 3), and the pane still present in `agent list` (condition 4). None of `reconcile`'s own preconditions apply here since the task is already RECORDED before sweep runs; only the reclaim leg should act.",
+  "description": "`multiverse sweep` (cli.py cmd_sweep/_sweep -> _reconcile_and_reclaim -> runner.reclaimable_panes) closes a RECORDED task's still-open pane: outcome already on record, a pane id recorded, the lane clean (branch=main, no worktree to dirty \u2014 a role that never gets a lane reads clean per reclaimable_panes condition 3), and the pane still present in `agent list` (condition 4). None of `reconcile`'s own preconditions apply here since the task is already RECORDED before sweep runs; only the reclaim leg should act. Intentional Rust divergence (task 20261230-builder-3c1719): one styled pane read immediately before the close protects an unsent draft in a finished pane.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -41,6 +41,20 @@
           "reply": {
             "exit": 0,
             "stdout": "{\"result\": {\"agents\": [{\"agent\": \"codex\", \"agent_status\": \"done\", \"cwd\": \"/tmp\", \"name\": \"\", \"pane_id\": \"w1:p1\"}]}}\n"
+          }
+        },
+        {
+          "match_argv": [
+            "pane",
+            "read",
+            "w1:p1",
+            "--source",
+            "visible",
+            "--ansi"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "\u203a \n\n  \u001b[2msample-model \u00b7 90% left\u001b[0m\n"
           }
         },
         {

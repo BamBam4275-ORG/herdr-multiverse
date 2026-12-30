@@ -8,7 +8,7 @@
 //! shortage — is retried rather than read as an unreachable Herdr; the
 //! reply is read with this file's hand-rolled JSON reader).
 //!
-//! A one-shot board reconciles settled tasks, closes confirmed idle panes,
+//! A one-shot board reconciles settled tasks, closes their confirmed idle panes,
 //! and expires stranded AWAITING tasks through `mv_state::tasks::reconcile_project`.
 //! `--no-reconcile`, `--read-only`, and watch skip these lifecycle writes.
 //! A completed pass stamps the project `.multiverse/orchestrator-pass` marker.
@@ -593,6 +593,16 @@ impl AgentPanes for BoardAgents<'_> {
         fetch_live_agents(self.binary)
             .ok()
             .map(|agents| agent_statuses(&agents))
+    }
+
+    fn read_styled(&mut self, pane: &str) -> Option<String> {
+        run_herdr(
+            mv_engine::mv_herdr::argv::pane_read_styled(pane),
+            self.binary,
+        )
+        .ok()
+        .filter(|result| result.ok())
+        .map(|result| result.stdout)
     }
 
     fn close(&mut self, pane: &str) -> bool {
@@ -2038,6 +2048,15 @@ impl LiveSource {
                                     require_live: true,
                                 },
                                 &mut panes,
+                                |task, agents| {
+                                    super::dispatch::pane_may_close(
+                                        root,
+                                        Some(&self.config),
+                                        task,
+                                        task.pane.as_deref().unwrap_or(""),
+                                        agents,
+                                    )
+                                },
                             );
                             if !outcome.append_failed.is_empty() {
                                 reconcile_failed

@@ -855,7 +855,18 @@ pub fn guard_script() -> &'static str {
 /// overrides the process environment when given, for tests.
 pub fn in_herdr_pane(environ: Option<&std::collections::HashMap<String, String>>) -> bool {
     match environ {
-        Some(map) => map.get("HERDR_ENV").map(String::as_str) == Some("1"),
+        Some(map) => {
+            #[cfg(unix)]
+            {
+                map.get("HERDR_ENV").map(String::as_str) == Some("1")
+            }
+            #[cfg(windows)]
+            {
+                map.iter().any(|(key, value)| {
+                    mv_core::proc::environment_name_eq(key, "HERDR_ENV") && value == "1"
+                })
+            }
+        }
         None => std::env::var("HERDR_ENV")
             .map(|value| value == "1")
             .unwrap_or(false),
@@ -1849,6 +1860,17 @@ mod tests {
     }
 
     #[test]
+    fn explicit_environment_map_uses_platform_name_comparison() {
+        let values = std::collections::HashMap::from([("herdr_env".into(), "1".into())]);
+        assert_eq!(in_herdr_pane(Some(&values)), cfg!(windows));
+        let values = std::collections::HashMap::from([("HERDR_ENV".into(), "true".into())]);
+        assert!(
+            !in_herdr_pane(Some(&values)),
+            "only names ignore case, never values"
+        );
+    }
+
+    #[test]
     fn pane_run_fits_checks_every_line_against_the_canonical_mode_limit() {
         assert!(pane_run_fits(&"x".repeat(PANE_RUN_LINE_LIMIT - 1)));
         assert!(!pane_run_fits(&"x".repeat(PANE_RUN_LINE_LIMIT)));
@@ -1858,7 +1880,9 @@ mod tests {
 
     /// Card `20261225-b-0d968f`: a real shell reads each quoted value back
     /// as one word with identical bytes.
+    // This checks /bin/sh parsing, owned by the separate pane-shell port.
     #[test]
+    #[cfg(unix)]
     fn posix_quote_round_trips_hostile_text_through_sh() {
         let long = "x".repeat(20_000);
         let values = [

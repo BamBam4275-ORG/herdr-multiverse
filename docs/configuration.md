@@ -3559,6 +3559,34 @@ stays open, under `reason=dispatch interrupted`, if someone is typing in it.
   it can be closed. SIGKILL cannot be caught: give the caller's time limit
   a grace period between its TERM and its KILL, or the pane stays open.
 
+**A finished pane keeps background work and unsent drafts.** Before an
+automatic close, one read with terminal styling checks both the input line
+and running background work. This applies to sweep reclaim,
+pre-dispatch reclaim, `tasks` reconciliation and `--reclaimable --yes`, board
+reconciliation, `dispatch --into`, re-dispatch cleanup, and the teardown of a
+successful `dispatch --wait` or council turn. A person's draft keeps the pane
+open and the pass says why. A dispatch into another lane can still proceed.
+`tasks`, `tasks --reconcile`, and board reconciliation only attempt to close
+panes whose outcomes they have just recorded. Once the text is submitted or
+cleared, sweep reclaim, pre-dispatch reclaim, or `tasks --reclaimable --yes`
+can check a kept pane again and close it.
+
+Grey suggestions, vendor placeholders, messages already sent above the input
+box, and the run's own brief do not keep a pane. Finished panes use the same
+input-line rule as ordinary failed starts: an unrecognised box permits
+closing. Claude panes with a running shell or monitor and Antigravity panes
+with a running task stay open, and so do unreadable panes of those vendors.
+The pass reports `waiting-on-shell: a background shell is still running`,
+`waiting-on-task: a background task is still running`, or that the pane could
+not be read to rule out background work. This is a normal keep: the recorded
+outcome and exit code stay the same, and a later reclaim can close the pane
+once the work ends. Other vendors keep their existing input-line behavior,
+including permitting a close when the read fails, with no extra pane read.
+A first brief held back for an unreadable input line keeps
+its stricter rule below. There is still a small gap between the final read
+and the close during which a person can start typing. Named operator closes
+such as `down`, `stop`, and forced closes keep their existing behavior.
+
 **A failed start's dead pane is closed.** Once a dispatch is recorded
 `failed-to-start` and its screen is saved, its pane is closed if nothing in it
 can go on: a launch line cut at `quote>` or `>`, a bare shell, an empty pane,

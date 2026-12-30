@@ -2528,8 +2528,8 @@ pub struct ReconcileOutcome {
     /// Task ids whose settled-but-unrecorded outcome this pass just wrote
     /// to the routing log.
     pub recorded: Vec<String>,
-    /// How many just-recorded panes this pass confirmed idle/done and
-    /// closed.
+    /// How many settled panes this pass confirmed idle/done and closed,
+    /// including a pane left open by an earlier pass.
     pub closed_panes: usize,
     /// How many AWAITING tasks this pass lease-expired.
     pub expired: usize,
@@ -2547,13 +2547,16 @@ pub struct ReconcileOutcome {
     pub append_failed: Vec<String>,
 }
 
-/// Shared reconcile: record UNRECORDED outcomes, optionally close settled
-/// panes, optionally `converge_stale`. Mirrors `tasklog.reconcile` plus
-/// `converge_stale` so board can call the same function next.
-pub fn reconcile_project(
+/// Shared reconcile: record UNRECORDED outcomes, optionally close panes
+/// whose outcomes this pass recorded, optionally `converge_stale`. Mirrors
+/// `tasklog.reconcile` plus `converge_stale` so board can call the same function next.
+/// `pane_may_close` is the caller's background-work and input-line guard,
+/// asked once, after identity and readiness checks, immediately before each close.
+pub fn reconcile_project<A: AgentPanes>(
     root: &Path,
     req: ReconcileRequest<'_>,
-    agents: &mut impl AgentPanes,
+    agents: &mut A,
+    pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> ReconcileOutcome {
     let live = agents.list_checked();
     if req.require_live && live.is_none() {
@@ -2563,18 +2566,26 @@ pub fn reconcile_project(
         };
     }
     let mut tasks = sweep_tasks(root);
-    reconcile_project_inner(root, req, agents, live.unwrap_or_default(), &mut tasks)
+    reconcile_project_inner(
+        root,
+        req,
+        agents,
+        live.unwrap_or_default(),
+        &mut tasks,
+        pane_may_close,
+    )
 }
 
 /// Like [`reconcile_project`], reusing a [`sweep_tasks`] snapshot the caller
 /// already loaded and updating newly recorded tasks in place so callers with
 /// `expire_stale: false` can render from the same snapshot without folding
 /// `routing.log` a second time.
-pub fn reconcile_project_with_tasks(
+pub fn reconcile_project_with_tasks<A: AgentPanes>(
     root: &Path,
     req: ReconcileRequest<'_>,
-    agents: &mut impl AgentPanes,
+    agents: &mut A,
     tasks: &mut [SweepTask],
+    pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> ReconcileOutcome {
     let live = agents.list_checked();
     if req.require_live && live.is_none() {
@@ -2583,15 +2594,23 @@ pub fn reconcile_project_with_tasks(
             ..ReconcileOutcome::default()
         };
     }
-    reconcile_project_inner(root, req, agents, live.unwrap_or_default(), tasks)
+    reconcile_project_inner(
+        root,
+        req,
+        agents,
+        live.unwrap_or_default(),
+        tasks,
+        pane_may_close,
+    )
 }
 
-fn reconcile_project_inner(
+fn reconcile_project_inner<A: AgentPanes>(
     root: &Path,
     req: ReconcileRequest<'_>,
-    agents: &mut impl AgentPanes,
+    agents: &mut A,
     live_status: Vec<LiveAgentStatus>,
     tasks: &mut [SweepTask],
+    pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> ReconcileOutcome {
     // Feeds `auto_supersede`/`expire_awaiting`'s own `is_awaiting` gate
     // below, not a same-occupant check by itself: `None` when the pane id
@@ -2702,7 +2721,7 @@ fn reconcile_project_inner(
     };
 
     let mut recorded_ids = Vec::new();
-    let mut recorded_panes: Vec<(String, Option<AgentState>, Option<String>)> = Vec::new();
+    let mut recorded_panes: Vec<(usize, Option<AgentState>)> = Vec::new();
     for pending_idx in written_indices {
         let item = &pending[pending_idx];
         let task = &mut tasks[item.task_idx];
@@ -2718,13 +2737,13 @@ fn reconcile_project_inner(
                 .iter()
                 .find(|agent| agent.pane_id == pane)
                 .and_then(|agent| agent.status);
-            recorded_panes.push((pane.to_string(), first, task.agent.clone()));
+            recorded_panes.push((item.task_idx, first));
         }
     }
 
     let mut closed_panes = 0;
     if req.close_panes && !recorded_panes.is_empty() {
-        closed_panes = close_settled_panes(agents, &recorded_panes);
+        closed_panes = close_settled_panes(agents, tasks, &recorded_panes, pane_may_close);
     }
 
     let mut superseded = Vec::new();
@@ -2765,7 +2784,7 @@ fn reconcile_project_inner(
     }
 }
 
-/// Close each just-recorded pane only when a *second* listing still shows
+/// Close each settled pane only when a *second* listing still shows
 /// it idle/done — never WORKING/BLOCKED, never an unknown status — and
 /// still hosts the same agent this task was dispatched under. Python
 /// `_close_settled_panes`. The pane id a task was recorded under is
@@ -2774,19 +2793,21 @@ fn reconcile_project_inner(
 /// destroy that agent's session instead of merely freeing a slot nobody
 /// needs anymore (card 20261108-b-37df85, mirroring `reclaim_pane_is_safe`/
 /// `reclaim_stale_panes`'s own same-agent-name confirmation).
-fn close_settled_panes(
-    agents: &mut impl AgentPanes,
-    recorded_panes: &[(String, Option<AgentState>, Option<String>)],
+fn close_settled_panes<A: AgentPanes>(
+    agents: &mut A,
+    tasks: &[SweepTask],
+    recorded_panes: &[(usize, Option<AgentState>)],
+    mut pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> usize {
-    let eligible: Vec<(&str, Option<&str>)> = recorded_panes
+    let eligible: Vec<&SweepTask> = recorded_panes
         .iter()
-        .filter(|(_, status, _)| {
+        .filter(|(_, status)| {
             !matches!(
                 status,
                 Some(AgentState::Working) | Some(AgentState::Blocked)
             )
         })
-        .map(|(pane, _, agent)| (pane.as_str(), agent.as_deref()))
+        .map(|(index, _)| &tasks[*index])
         .collect();
     if eligible.is_empty() {
         return 0;
@@ -2795,7 +2816,9 @@ fn close_settled_panes(
         return 0;
     };
     let mut closed = 0;
-    for (pane, recorded_agent) in eligible {
+    for task in eligible {
+        let pane = task.pane.as_deref().expect("recorded pane");
+        let recorded_agent = task.agent.as_deref();
         let Some(current) = fresh.iter().find(|agent| agent.pane_id == pane) else {
             continue;
         };
@@ -2805,7 +2828,7 @@ fn close_settled_panes(
         if !current.status.is_some_and(AgentState::is_ready_for_input) {
             continue;
         }
-        if agents.close(pane) {
+        if pane_may_close(task, agents) && agents.close(pane) {
             closed += 1;
         }
     }
@@ -2832,6 +2855,7 @@ pub fn reconcile_settled(
             require_live: false,
         },
         agents,
+        |_, _| true,
     )
     .recorded
 }
@@ -3294,11 +3318,10 @@ pub fn sweep_project_with_live(
 /// [`sweep_project_with_live`] using tasks folded from the caller's checked
 /// routing-history snapshot. Fresh write-time concurrency checks still run.
 ///
-/// `input_line_is_free` is asked right before the pane of a task that failed
-/// to start ([`SweepTask::failed_to_start`]) is reclaimed: may it be closed,
-/// or is there text in its input line? The reader of input lines is in
-/// `mv-engine`, above this crate. [`sweep_project_with_live`] has none, and
-/// leaves every pane open whose brief was held back
+/// `pane_may_close` is asked right before any candidate pane is reclaimed:
+/// may it be closed, or does background work or input text keep it open?
+/// The classifier is in `mv-engine`, above this crate.
+/// [`sweep_project_with_live`] has none, and leaves every pane open whose brief was held back
 /// ([`SweepTask::brief_held`]).
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_project_from_tasks<A: AgentPanes>(
@@ -3311,7 +3334,7 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
     sleep_minutes: i64,
     live: Option<&[LiveAgentStatus]>,
     agents: &mut A,
-    mut input_line_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
+    mut pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> (SweepReport, Vec<SweepTask>) {
     let adopted = live.map_or_else(Vec::new, |live| {
         adopt_failed_starts(root, &mut tasks, live, None, !dry_run, agents)
@@ -3440,13 +3463,16 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
         .filter(|(task, _)| reclaim_lane_is_safe(task, &lane_checks))
         .collect();
 
-    let mut may_close = |task: &SweepTask, agents: &mut A| {
-        !task.failed_to_start() || input_line_is_free(task, agents)
-    };
     let mut reclaimed = 0;
     if dry_run {
-        for (task, _) in &candidates {
-            reclaimed += usize::from(may_close(task, agents));
+        for (task, agent) in &candidates {
+            // Preserve the raw preview count for non-idle candidates without
+            // reading an input line whose pane this pass could not close.
+            reclaimed += if agent.status.is_some_and(AgentState::is_ready_for_input) {
+                usize::from(pane_may_close(task, agents))
+            } else {
+                1
+            };
         }
     } else {
         // `_confirm_reclaim_candidates`: the first listing must already
@@ -3482,7 +3508,7 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
                     if Some(second) != first.status || !second.is_ready_for_input() {
                         continue;
                     }
-                    if may_close(task, agents) && agents.close(pane) {
+                    if pane_may_close(task, agents) && agents.close(pane) {
                         reclaimed += 1;
                     }
                 }
@@ -6719,6 +6745,7 @@ mod tests {
                 require_live: true,
             },
             agents,
+            |_, _| true,
         )
     }
 
@@ -6985,7 +7012,7 @@ mod tests {
         assert_eq!(outcome.adopted, [FAILED_START_TASK]);
     }
 
-    /// Drop the `may_close` check before `agents.close` in
+    /// Drop the `pane_may_close` check before `agents.close` in
     /// `sweep_project_from_tasks` and the first pass closes the pane. Make it
     /// ask for `brief_held` alone and the ordinary failed start's closes.
     #[test]
@@ -8111,6 +8138,7 @@ mod tests {
                 require_live: true,
             },
             &mut agents,
+            |_, _| true,
         );
         assert_eq!(outcome.recorded, [older]);
         assert_eq!(outcome.closed_panes, 0);
@@ -8420,7 +8448,7 @@ mod tests {
             require_live: false,
         };
         let outcome = crate::log::with_append_write_failure(0, || {
-            reconcile_project(&root, request(), &mut FakeAgents::new(&[]))
+            reconcile_project(&root, request(), &mut FakeAgents::new(&[]), |_, _| true)
         });
         let _ = take_reconcile_write_error();
         assert!(outcome.recorded.is_empty());
@@ -8429,7 +8457,7 @@ mod tests {
             vec!["20250101-fixer-aaaaaa".to_string()]
         );
 
-        let outcome = reconcile_project(&root, request(), &mut FakeAgents::new(&[]));
+        let outcome = reconcile_project(&root, request(), &mut FakeAgents::new(&[]), |_, _| true);
         assert!(outcome.append_failed.is_empty());
         assert_eq!(outcome.recorded, vec!["20250101-fixer-aaaaaa".to_string()]);
     }
@@ -10983,6 +11011,7 @@ mod tests {
                 require_live: true,
             },
             &mut idle,
+            |_, _| true,
         );
         assert_eq!(
             outcome.recorded,
@@ -11019,6 +11048,7 @@ mod tests {
                 require_live: true,
             },
             &mut working,
+            |_, _| true,
         );
         assert!(
             outcome.recorded.is_empty(),
@@ -11066,6 +11096,7 @@ mod tests {
                 require_live: true,
             },
             &mut reused,
+            |_, _| true,
         );
         assert_eq!(
             outcome.recorded,
@@ -11108,6 +11139,7 @@ mod tests {
                 require_live: true,
             },
             &mut agents,
+            |_, _| true,
         );
         assert!(outcome.herdr_down);
         assert!(outcome.recorded.is_empty());
@@ -11410,6 +11442,7 @@ mod tests {
             },
             &mut agents,
             &mut stale_tasks,
+            |_, _| true,
         );
         assert!(stale_outcome.recorded.is_empty());
         assert_eq!(locked_record_folds(), 1);
@@ -11745,6 +11778,7 @@ mod tests {
             },
             &mut agents,
             &mut tasks,
+            |_, _| true,
         );
         assert_eq!(outcome.recorded.len(), 6);
         assert_eq!(
