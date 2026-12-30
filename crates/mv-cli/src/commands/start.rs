@@ -11,7 +11,9 @@
 //! directly (architecture.md routes Herdr access through `mv-engine`).
 //!
 //! `--reseed` on a project whose workspace is already open re-points the
-//! live session when the seed is stale, and skips a current seed. Card
+//! live session when the seed is stale, or when an earlier re-point never
+//! landed (`nexus_seed::repoint_is_owed`), and skips a current seed with
+//! nothing owed. Card
 //! `20261102-b-a01bbc`'s `FleetState::orchestrator_agent` finds the named
 //! agent's pane by identity, a blocked/dialog state is reported rather
 //! than typed into, and a clear one is re-seeded through
@@ -1179,9 +1181,82 @@ fn handoff_summary(handoff: &nexus_seed::Handoff) -> String {
 /// `run`'s batch and [`start_one_by_path`] (`new`'s final step), so the
 /// two call sites cannot drift on what "opened"/"seeded" means.
 enum Outcome {
-    Opened { message: String, seeded: bool },
-    Idle { message: String },
-    Failed { message: String },
+    Opened {
+        message: String,
+        seeded: bool,
+    },
+    Idle {
+        message: String,
+    },
+    /// An open project whose seed was looked at, or `--reseed` on a closed
+    /// one. Succeeds like `Idle`, whatever `result` says.
+    Reseed {
+        message: String,
+        result: Reseed,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// What `--reseed` did for one project, for [`ReseedCounts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reseed {
+    /// The prompt landed.
+    Reloaded,
+    /// The file is current and no re-point is owed. Nothing was sent.
+    Current,
+    /// Nothing was typed because of what the pane shows: blocked, unreadable,
+    /// on a dialog or menu, or with text in its input line.
+    Refused,
+    /// No pane to send to, or the send did not land.
+    Failed,
+    NotOpen,
+}
+
+/// Counts for the closing line of a `--reseed` run.
+#[derive(Default)]
+struct ReseedCounts {
+    reloaded: usize,
+    current: usize,
+    refused: usize,
+    failed: usize,
+    not_open: usize,
+}
+
+impl ReseedCounts {
+    fn add(&mut self, result: Reseed) {
+        *match result {
+            Reseed::Reloaded => &mut self.reloaded,
+            Reseed::Current => &mut self.current,
+            Reseed::Refused => &mut self.refused,
+            Reseed::Failed => &mut self.failed,
+            Reseed::NotOpen => &mut self.not_open,
+        } += 1;
+    }
+}
+
+/// The closing line of `run`. `reseed` is `None` without `--reseed`.
+fn closing_line(opened: usize, wanted: usize, reseed: Option<&ReseedCounts>) -> String {
+    match reseed {
+        None => format!("opened {opened} of {wanted}"),
+        Some(counts) => format!(
+            "reloaded {} of {wanted}; {} already current, {} refused, {} failed, {} not open",
+            counts.reloaded, counts.current, counts.refused, counts.failed, counts.not_open
+        ),
+    }
+}
+
+/// Drop the owed re-point once the Nexus has its seed. A mark that cannot be
+/// removed costs one extra prompt later, so it is said, not a failure.
+fn repoint_done(name: &str, seed: &Path) -> String {
+    match nexus_seed::clear_repoint(seed) {
+        Ok(()) => String::new(),
+        Err(error) => format!(
+            "\n  {name:<20} warning: {error}; the next `multiverse start {name} --reseed` will \
+             prompt it again"
+        ),
+    }
 }
 
 /// Python `pathlib.Path.home()`: a nonempty `$HOME` is used as-is; an
@@ -1447,7 +1522,13 @@ fn launch_project<H: Herdr>(
                 nexus_seed::seed_is_stale(seed, context)
             })
         };
-        if matches!(was_stale, Ok(Some(false))) && !orchestrator_dead {
+        let seed = nexus_seed::seed_path(path);
+        // An earlier run wrote this file but its prompt never landed. A mark
+        // that cannot be read counts as owed: one prompt too many is cheaper
+        // than a Nexus left on its old instructions.
+        let owed = nexus_seed::repoint_is_owed(&seed).unwrap_or(true);
+        let is_current = matches!(was_stale, Ok(Some(false))) && !orchestrator_dead;
+        if is_current && !owed {
             let found = find_orchestrator_agent(fleet, name, path, seat, short);
             // Python `cli.cmd_start:5586-5589`: `_label_orchestrator_pane`
             // runs here too, not only on the fresh-open path above — a
@@ -1491,7 +1572,7 @@ fn launch_project<H: Herdr>(
                 dashboard,
                 message,
             );
-            return Outcome::Idle {
+            return Outcome::Reseed {
                 message: maybe_dashboard(
                     herdr,
                     config,
@@ -1502,14 +1583,26 @@ fn launch_project<H: Herdr>(
                     dashboard,
                     message,
                 ),
+                result: Reseed::Current,
             };
         }
-        let backup = if is_hub {
-            with_home_seed(config, config_path, path, |seed, context| {
-                nexus_seed::write_home_seed(seed, context)
-            })
+        // Owed before the write, so nothing that stops this run in between
+        // can leave a current file nobody was told about. A current file is
+        // not written again: its mark is there already, and so may be a
+        // person's edits.
+        let backup = if is_current {
+            Ok(None)
         } else {
-            write_project_seed(config, config_path, project, path).map(|(backup, _handoff)| backup)
+            nexus_seed::owe_repoint(&seed).and_then(|()| {
+                if is_hub {
+                    with_home_seed(config, config_path, path, |seed, context| {
+                        nexus_seed::write_home_seed(seed, context)
+                    })
+                } else {
+                    write_project_seed(config, config_path, project, path)
+                        .map(|(backup, _handoff)| backup)
+                }
+            })
         };
         let backup = match backup {
             Ok(backup) => backup,
@@ -1528,8 +1621,11 @@ fn launch_project<H: Herdr>(
             ),
             None => String::new(),
         };
-        let seed = nexus_seed::seed_path(path);
-        let seed_display = seed.display();
+        let file = if is_current {
+            format!("{} is current", seed.display())
+        } else {
+            format!("RESEEDED {}", seed.display())
+        };
         let found = find_reseed_target(herdr, fleet, name, path, seat, short);
         // Python `cli.cmd_start:5643-5646`: `_label_orchestrator_pane` runs
         // as soon as the pane is found, before the blocked/dialog/send
@@ -1550,16 +1646,30 @@ fn launch_project<H: Herdr>(
                 Duration::from_secs(30),
             );
         }
-        let reseed_line = match found {
-            None => format!(
-                "  {name:<20} RESEEDED {seed_display} — but its root pane could not be \
-                 found, so the session was NOT re-pointed; it will read the new file only \
-                 when it next starts"
-            ),
-            Some((agent_name, live)) if live.is_blocked() => format!(
-                "  {name:<20} RESEEDED {seed_display} — but {agent_name} is blocked and \
-                 may never have read it — clear its prompt, then \
-                 `multiverse start {name} --reseed`"
+        let (reseed_line, result) = match found {
+            None => {
+                // Without a seat there is no Nexus to owe anything to.
+                let note = if seat_account.is_none() {
+                    repoint_done(name, &seed)
+                } else {
+                    String::new()
+                };
+                (
+                    format!(
+                        "  {name:<20} {file} — but its root pane could not be \
+                         found, so the session was NOT re-pointed; it will read the new file only \
+                         when it next starts{note}"
+                    ),
+                    Reseed::Failed,
+                )
+            }
+            Some((agent_name, live)) if live.is_blocked() => (
+                format!(
+                    "  {name:<20} {file} — but {agent_name} is blocked and \
+                     may never have read it — clear its prompt, then \
+                     `multiverse start {name} --reseed`"
+                ),
+                Reseed::Refused,
             ),
             Some((agent_name, live)) => {
                 // Python `cli.cmd_start`: a separate probe read before the
@@ -1579,20 +1689,26 @@ fn launch_project<H: Herdr>(
                     _ => None,
                 };
                 match pane_text {
-                    None => format!(
-                        "  {name:<20} RESEEDED {seed_display} — but {agent_name} could not \
-                         be read, so the session was NOT re-pointed; clear or inspect it, \
-                         then `multiverse start {name} --reseed`"
+                    None => (
+                        format!(
+                            "  {name:<20} {file} — but {agent_name} could not \
+                             be read, so the session was NOT re-pointed; clear or inspect it, \
+                             then `multiverse start {name} --reseed`"
+                        ),
+                        Reseed::Refused,
                     ),
                     Some(text) => {
                         let kind = seat_account
                             .map(|account| account.kind.as_str())
                             .unwrap_or("");
                         match mv_engine::runner::dialog_or_menu_reason(&text, kind) {
-                            Some(reason) => format!(
-                                "  {name:<20} RESEEDED {seed_display} — but {agent_name} is \
-                                 parked on a {reason}, so the session was NOT re-pointed; \
-                                 clear it, then `multiverse start {name} --reseed`"
+                            Some(reason) => (
+                                format!(
+                                    "  {name:<20} {file} — but {agent_name} is \
+                                     parked on a {reason}, so the session was NOT re-pointed; \
+                                     clear it, then `multiverse start {name} --reseed`"
+                                ),
+                                Reseed::Refused,
                             ),
                             None => {
                                 let pointer = if is_hub {
@@ -1609,13 +1725,30 @@ fn launch_project<H: Herdr>(
                                     live.state_change_seq,
                                     timing,
                                 ) {
-                                    Ok(()) => format!(
-                                        "  {name:<20} reseeded and re-pointed ({agent_name})"
-                                    ),
-                                    Err(error) => format!(
-                                        "  {name:<20} RESEEDED {seed_display} — re-point \
-                                         FAILED: {error}. The file is current; the session \
-                                         is not."
+                                    Ok(()) => {
+                                        let done = if is_current {
+                                            "file was already current; re-pointed"
+                                        } else {
+                                            "reseeded and re-pointed"
+                                        };
+                                        let note = repoint_done(name, &seed);
+                                        (
+                                            format!("  {name:<20} {done} ({agent_name}){note}"),
+                                            Reseed::Reloaded,
+                                        )
+                                    }
+                                    Err(error) => (
+                                        format!(
+                                            "  {name:<20} {file} — re-point \
+                                             FAILED: {error}. The file is current; the session \
+                                             is not. Look at its pane, then \
+                                             `multiverse start {name} --reseed`"
+                                        ),
+                                        if mv_engine::input_line::nothing_was_sent(&error) {
+                                            Reseed::Refused
+                                        } else {
+                                            Reseed::Failed
+                                        },
                                     ),
                                 }
                             }
@@ -1634,7 +1767,7 @@ fn launch_project<H: Herdr>(
             dashboard,
             format!("{backup_note}{reseed_line}"),
         );
-        return Outcome::Idle {
+        return Outcome::Reseed {
             message: maybe_dashboard(
                 herdr,
                 config,
@@ -1645,11 +1778,13 @@ fn launch_project<H: Herdr>(
                 dashboard,
                 message,
             ),
+            result,
         };
     }
     if reseed {
-        return Outcome::Idle {
+        return Outcome::Reseed {
             message: format!("  {name:<20} not open — nothing to reseed"),
+            result: Reseed::NotOpen,
         };
     }
 
@@ -1789,16 +1924,29 @@ fn launch_project<H: Herdr>(
         }
     };
 
-    let seed_write = if is_hub {
-        with_home_seed(config, config_path, path, |seed, context| {
-            nexus_seed::write_home_seed(seed, context)
-        })
-        .map(|_| nexus_seed::Handoff::None)
+    // Owed until this launch hands the new Nexus its seed, so one that comes
+    // up unseeded can still be re-pointed. Without a seat nothing is launched,
+    // and the Nexus an older mark was for is gone; a mark that cannot be
+    // removed then is no reason to fail the start.
+    let seed = nexus_seed::seed_path(path);
+    let owed = if seat_account.is_some() {
+        nexus_seed::owe_repoint(&seed)
     } else {
-        write_project_seed(config, config_path, project, path).map(|(_, handoff)| handoff)
+        let _ = nexus_seed::clear_repoint(&seed);
+        Ok(())
     };
-    let (seed, handoff) = match seed_write {
-        Ok(handoff) => (nexus_seed::seed_path(path), handoff),
+    let seed_write = owed.and_then(|()| {
+        if is_hub {
+            with_home_seed(config, config_path, path, |seed, context| {
+                nexus_seed::write_home_seed(seed, context)
+            })
+            .map(|_| nexus_seed::Handoff::None)
+        } else {
+            write_project_seed(config, config_path, project, path).map(|(_, handoff)| handoff)
+        }
+    });
+    let handoff = match seed_write {
+        Ok(handoff) => handoff,
         Err(error) => {
             let mut message =
                 format!("  {name:<20} FAILED — cannot preserve or write seed: {error}");
@@ -1905,7 +2053,8 @@ fn launch_project<H: Herdr>(
             timing,
         );
         if result.seeded {
-            seat_fragment = format!("  {launch_command}  {agent_name}");
+            let note = repoint_done(name, &seed);
+            seat_fragment = format!("  {launch_command}  {agent_name}{note}");
             seeded = true;
         } else {
             seat_fragment = format!("  {launch_command}  (unseeded: {})", result.note);
@@ -2166,7 +2315,9 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 dashboard,
             ) {
                 return match outcome {
-                    Outcome::Idle { message } | Outcome::Opened { message, .. } => {
+                    Outcome::Idle { message }
+                    | Outcome::Opened { message, .. }
+                    | Outcome::Reseed { message, .. } => {
                         println!("{message}");
                         Ok(())
                     }
@@ -2185,6 +2336,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let mut project_opened = 0usize;
     let mut project_seeded = 0usize;
     let mut hub_seeded = 0usize;
+    let mut reseeds = ReseedCounts::default();
 
     for name in &wanted {
         let project = &config.projects[name];
@@ -2192,6 +2344,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         let Some(path) = project_path(project) else {
             println!("  {name:<20} FAILED — path is not configured");
             failed += 1;
+            reseeds.add(Reseed::Failed);
             continue;
         };
         match launch_project(
@@ -2224,14 +2377,22 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 }
             }
             Outcome::Idle { message } => println!("{message}"),
+            Outcome::Reseed { message, result } => {
+                println!("{message}");
+                reseeds.add(result);
+            }
             Outcome::Failed { message } => {
                 println!("{message}");
                 failed += 1;
+                reseeds.add(Reseed::Failed);
             }
         }
     }
 
-    println!("\nopened {opened} of {}", wanted.len());
+    println!(
+        "\n{}",
+        closing_line(opened, wanted.len(), reseed.then_some(&reseeds))
+    );
     if let Some(summary) = batch_summary(
         any_nexus,
         opened,
@@ -2313,7 +2474,9 @@ pub(crate) fn start_one_by_path(
         &Timing::default(),
     ) {
         Outcome::Failed { message } => Err(message.into()),
-        Outcome::Opened { message, .. } | Outcome::Idle { message } => Ok(message),
+        Outcome::Opened { message, .. }
+        | Outcome::Idle { message }
+        | Outcome::Reseed { message, .. } => Ok(message),
     }
 }
 
@@ -2353,7 +2516,9 @@ pub(crate) fn start_on_seat<H: Herdr>(
         &Timing::default(),
     ) {
         Outcome::Failed { message } => Err(message),
-        Outcome::Opened { message, .. } | Outcome::Idle { message } => Ok(message),
+        Outcome::Opened { message, .. }
+        | Outcome::Idle { message }
+        | Outcome::Reseed { message, .. } => Ok(message),
     }
 }
 
@@ -3029,6 +3194,7 @@ mod tests {
         match outcome {
             Outcome::Opened { message, .. }
             | Outcome::Idle { message }
+            | Outcome::Reseed { message, .. }
             | Outcome::Failed { message } => message,
         }
     }
@@ -4370,6 +4536,497 @@ mod tests {
             "{:?}",
             herdr.calls
         );
+    }
+
+    /// One open project (or the hub) with a Claude Nexus seat, for the owed
+    /// re-point tests.
+    struct ReseedRig {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        config: Config,
+        config_path: PathBuf,
+        name: &'static str,
+        agent: String,
+    }
+
+    impl ReseedRig {
+        fn new(name: &'static str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let root = base.join("root");
+            let seat_home = base.join("claude-home");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&seat_home).unwrap();
+            let config_path = base.join("config.toml");
+            let config = load_config_str(
+                &format!(
+                    "[accounts.nexus-seat]\n\
+                     kind = \"claude\"\n\
+                     config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+                     config_dir = \"{}\"\n\
+                     interactive = true\n\
+                     command = \"claude-interactive\"\n\
+                     [projects.{name}]\npath = \"{}\"\n",
+                    seat_home.display(),
+                    root.display()
+                ),
+                &config_path,
+            )
+            .unwrap();
+            let (seat, short) =
+                naming_parts(&config.projects[name], Some(&config.accounts["nexus-seat"]));
+            let agent = nexus_agent_name(name, seat, short).unwrap();
+            Self {
+                _dir: dir,
+                root,
+                config,
+                config_path,
+                name,
+                agent,
+            }
+        }
+
+        fn seed(&self) -> PathBuf {
+            nexus_seed::seed_path(&self.root)
+        }
+
+        fn owed(&self) -> bool {
+            nexus_seed::repoint_is_owed(&self.seed()).unwrap()
+        }
+
+        fn fleet(&self, status: &str, seq: u64) -> FleetState {
+            let root = &self.root;
+            let mut listings = Scripted::new(vec![
+                (
+                    "workspace list",
+                    ok(
+                        json!({"result": {"workspaces": [{"label": self.name, "workspace_id": "w1"}]}}),
+                    ),
+                ),
+                (
+                    "pane list",
+                    ok(
+                        json!({"result": {"panes": [{"workspace_id": "w1", "pane_id": "w1:p1", "foreground_cwd": root}]}}),
+                    ),
+                ),
+                (
+                    "agent list",
+                    ok(
+                        json!({"result": {"agents": [{"name": self.agent, "pane_id": "w1:p1", "agent_status": status, "state_change_seq": seq}]}}),
+                    ),
+                ),
+            ]);
+            FleetState::fetch(&mut listings, true).unwrap()
+        }
+
+        fn agent_at(&self, seq: u64) -> CommandResult {
+            ok(json!({"result": {"agent": {
+                "name": self.agent,
+                "pane_id": "w1:p1",
+                "agent_status": "idle",
+                "state_change_seq": seq
+            }}}))
+        }
+
+        fn launch(&self, herdr: &mut Scripted, fleet: &FleetState) -> Outcome {
+            launch_project(
+                herdr,
+                &self.config,
+                &self.config_path,
+                &self.config.projects[self.name],
+                &self.root,
+                Some(&self.config.accounts["nexus-seat"]),
+                fleet,
+                true,
+                false,
+                &NO_WAIT,
+            )
+        }
+
+        /// Run `--reseed` once against exactly `replies` (the hub looks at its
+        /// board tab after them) and count the prompts it sent.
+        fn reseed(
+            &self,
+            fleet: &FleetState,
+            mut replies: Vec<(&'static str, CommandResult)>,
+        ) -> (String, Reseed, usize) {
+            if self.name == HUB_PROJECT_NAME {
+                replies.push((
+                    "tab list",
+                    ok(json!({"result": {"tabs": [{
+                        "workspace_id": "w1", "tab_id": "w1:t2", "label": "board", "pane_count": 1
+                    }]}})),
+                ));
+                replies.push((
+                    "pane list",
+                    ok(json!({"result": {"panes": [{
+                        "workspace_id": "w1", "tab_id": "w1:t2", "pane_id": "w1:p9",
+                        "label": "board"
+                    }]}})),
+                ));
+            }
+            let mut herdr = Scripted::new(replies);
+            let Outcome::Reseed { message, result } = self.launch(&mut herdr, fleet) else {
+                panic!("an open project must end as Outcome::Reseed");
+            };
+            assert!(herdr.replies.is_empty(), "{message}: {:?}", herdr.calls);
+            let prompts = herdr
+                .calls
+                .iter()
+                .filter(|call| call.starts_with("agent prompt"))
+                .count();
+            (message, result, prompts)
+        }
+
+        fn landing(&self) -> Vec<(&'static str, CommandResult)> {
+            vec![
+                ("pane rename", ok(json!({"result": {}}))),
+                ("agent read", readable("ready\n❯ \n")),
+                ("pane read", readable("ready\n❯ \n")),
+                ("agent prompt", ok(json!({"result": {}}))),
+                ("agent get", self.agent_at(2)),
+                ("pane read", readable("ready\n❯ \n")),
+            ]
+        }
+
+        /// Everything that keeps a prompt from landing: what the pane is like,
+        /// Herdr's replies, how the run ends, and words of its message.
+        fn obstacle(
+            &self,
+            kind: &str,
+        ) -> (
+            FleetState,
+            Vec<(&'static str, CommandResult)>,
+            Reseed,
+            &'static str,
+        ) {
+            const DRAFT: &str = "────\n❯ half a line\n────\n";
+            let rename = ("pane rename", ok(json!({"result": {}})));
+            let idle = self.fleet("idle", 1);
+            match kind {
+                "blocked" => (
+                    self.fleet("blocked", 1),
+                    vec![rename],
+                    Reseed::Refused,
+                    "is blocked and may never have read it",
+                ),
+                "unreadable" => (
+                    idle,
+                    vec![rename, ("agent read", failed("pane gone"))],
+                    Reseed::Refused,
+                    "could not be read, so the session was NOT re-pointed",
+                ),
+                "dialog" => (
+                    idle,
+                    vec![
+                        rename,
+                        ("agent read", readable("Do you trust this folder?")),
+                    ],
+                    Reseed::Refused,
+                    "is parked on a dialog (trust dialog)",
+                ),
+                "half-typed line" => (
+                    idle,
+                    vec![
+                        rename,
+                        ("agent read", readable(DRAFT)),
+                        ("pane read", readable(DRAFT)),
+                    ],
+                    Reseed::Refused,
+                    "re-point FAILED: ",
+                ),
+                "failed send" => (
+                    idle,
+                    vec![
+                        rename,
+                        ("agent read", readable("ready\n❯ \n")),
+                        ("pane read", readable("ready\n❯ \n")),
+                        ("agent prompt", failed("herdr refused the prompt")),
+                        ("agent get", self.agent_at(1)),
+                        ("pane read", readable("ready\n❯ \n")),
+                        ("agent prompt", failed("herdr refused the prompt")),
+                        ("agent get", self.agent_at(1)),
+                    ],
+                    Reseed::Failed,
+                    "re-point FAILED: herdr refused the prompt",
+                ),
+                "missing pane" => (
+                    open_fleet(self.name, &self.root),
+                    vec![(
+                        "pane list",
+                        ok(
+                            json!({"result": {"panes": [{"workspace_id": "w1", "pane_id": "w1:p1", "foreground_cwd": self.root}]}}),
+                        ),
+                    )],
+                    Reseed::Failed,
+                    "its root pane could not be found",
+                ),
+                other => panic!("no such obstacle: {other}"),
+            }
+        }
+    }
+
+    const NO_WAIT: Timing = Timing {
+        readiness: Duration::ZERO,
+        prompt: Duration::ZERO,
+        poll: Duration::ZERO,
+    };
+
+    /// The hub follows the same rule, so every case runs for both.
+    /// Fails without:
+    /// - `owe_repoint` before the write, or the `&& !owed` that keeps an owed
+    ///   run off the "already current" way out: the retry sends nothing;
+    /// - the checks before the send, on the second refused run, whose file is
+    ///   current already;
+    /// - `repoint_done` after a landed prompt: the last run prompts again;
+    /// - `if is_current { Ok(None) }`: the retry moves a person's edits away.
+    #[test]
+    fn a_refused_repoint_stays_owed_and_lands_exactly_once() {
+        let _state = StateDirEnvGuard::new();
+        for name in ["sandbox", HUB_PROJECT_NAME] {
+            for kind in [
+                "blocked",
+                "unreadable",
+                "dialog",
+                "half-typed line",
+                "failed send",
+                "missing pane",
+            ] {
+                let rig = ReseedRig::new(name);
+                for file in ["stale", "current"] {
+                    let (fleet, replies, expected, words) = rig.obstacle(kind);
+                    let (message, result, prompts) = rig.reseed(&fleet, replies);
+                    let case = format!("{name}, {kind}, {file} file: {message}");
+                    assert!(message.contains(words), "{case}");
+                    assert_eq!(result, expected, "{case}");
+                    assert_eq!(prompts, if kind == "failed send" { 2 } else { 0 }, "{case}");
+                    assert!(rig.owed(), "{case}");
+                }
+                let edited = format!(
+                    "{}\nHuman note.\n",
+                    std::fs::read_to_string(rig.seed()).unwrap()
+                );
+                std::fs::write(rig.seed(), &edited).unwrap();
+
+                let (message, result, prompts) = rig.reseed(&rig.fleet("idle", 1), rig.landing());
+                let case = format!("{name}, {kind}, retry: {message}");
+                assert!(message.contains("already current; re-pointed ("), "{case}");
+                assert_eq!((result, prompts), (Reseed::Reloaded, 1), "{case}");
+                assert!(!rig.owed(), "{case}");
+                assert_eq!(
+                    std::fs::read_to_string(rig.seed()).unwrap(),
+                    edited,
+                    "{case}"
+                );
+
+                let (message, result, prompts) = rig.reseed(
+                    &rig.fleet("idle", 2),
+                    vec![("pane rename", ok(json!({"result": {}})))],
+                );
+                let case = format!("{name}, {kind}, third run: {message}");
+                assert!(
+                    message.contains("already current — not re-pointed"),
+                    "{case}"
+                );
+                assert_eq!((result, prompts), (Reseed::Current, 0), "{case}");
+                assert!(!rig.owed(), "{case}");
+            }
+        }
+    }
+
+    /// Fails without `repoint_done` after a landed prompt.
+    #[test]
+    fn a_stale_reseed_that_lands_leaves_nothing_owed() {
+        let _state = StateDirEnvGuard::new();
+        for name in ["sandbox", HUB_PROJECT_NAME] {
+            let rig = ReseedRig::new(name);
+            let (message, result, prompts) = rig.reseed(&rig.fleet("idle", 1), rig.landing());
+            assert!(message.contains("reseeded and re-pointed ("), "{message}");
+            assert_eq!((result, prompts), (Reseed::Reloaded, 1), "{message}");
+            assert!(!rig.owed(), "{message}");
+        }
+    }
+
+    /// The scripted Herdr panics on the first call after the write, which is
+    /// where a killed `start` would stop. Fails when the mark is only written
+    /// once a refusal is known.
+    #[test]
+    fn a_crash_after_the_seed_write_leaves_the_repoint_owed() {
+        let _state = StateDirEnvGuard::new();
+        let rig = ReseedRig::new("sandbox");
+        let fleet = rig.fleet("idle", 1);
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rig.launch(&mut Scripted::new(vec![]), &fleet);
+        }));
+        assert!(crashed.is_err());
+        assert!(rig.seed().is_file());
+        assert!(rig.owed());
+        let (message, result, prompts) = rig.reseed(&fleet, rig.landing());
+        assert_eq!((result, prompts), (Reseed::Reloaded, 1), "{message}");
+    }
+
+    /// Fails when `owe_repoint` comes after the seed write (first half), or
+    /// when its error does not stop that write (second half).
+    #[test]
+    fn the_repoint_is_owed_before_the_seed_is_written() {
+        let _state = StateDirEnvGuard::new();
+        let rig = ReseedRig::new("sandbox");
+        // A folder in the seed's place makes the write itself fail.
+        std::fs::create_dir_all(rig.seed()).unwrap();
+        let outcome = rig.launch(&mut Scripted::new(vec![]), &rig.fleet("idle", 1));
+        assert!(matches!(outcome, Outcome::Failed { .. }));
+        assert!(rig.owed());
+
+        let rig = ReseedRig::new("sandbox");
+        std::fs::create_dir_all(rig.root.join(".multiverse/nexus.md.repoint")).unwrap();
+        let outcome = rig.launch(&mut Scripted::new(vec![]), &rig.fleet("idle", 1));
+        assert!(matches!(outcome, Outcome::Failed { .. }));
+        let message = outcome_message(outcome);
+        assert!(
+            message.contains("cannot record the owed re-point"),
+            "{message}"
+        );
+        assert!(!rig.seed().exists());
+    }
+
+    /// Fails without `repoint_done` after a seeded launch (first case),
+    /// without `owe_repoint` before the launch (second), or without
+    /// `clear_repoint` when no seat is configured (third).
+    #[test]
+    fn a_fresh_start_owes_a_repoint_only_when_its_nexus_came_up_unseeded() {
+        let _state = StateDirEnvGuard::new();
+        let created = || {
+            (
+                "workspace create",
+                ok(
+                    json!({"result": {"workspace": {"workspace_id": "w1"}, "root_pane": {"pane_id": "w1:p1"}}}),
+                ),
+            )
+        };
+        let agent_at = |seq: u64| {
+            ok(json!({"result": {"agent": {
+                "name": "sandbox-nexu-ne", "pane_id": "w1:p1",
+                "agent_status": "idle", "state_change_seq": seq
+            }}}))
+        };
+        for (case, marked, seated, launches) in [
+            ("seeded", true, true, true),
+            ("unseeded", false, true, false),
+            ("no seat", true, false, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let sandbox = base.join("sandbox");
+            let seat_home = base.join("codex-home");
+            std::fs::create_dir_all(&sandbox).unwrap();
+            std::fs::create_dir_all(&seat_home).unwrap();
+            let config_path = base.join("config.toml");
+            let config = load_config_str(
+                &format!(
+                    "[accounts.nexus-seat]\n\
+                     kind = \"codex\"\n\
+                     config_dir_var = \"CODEX_HOME\"\n\
+                     config_dir = \"{}\"\n\
+                     interactive = true\n\
+                     command = \"codex\"\n\
+                     [projects.sandbox]\npath = \"{}\"\n",
+                    seat_home.display(),
+                    sandbox.display()
+                ),
+                &config_path,
+            )
+            .unwrap();
+            let seed = nexus_seed::seed_path(&sandbox);
+            if marked {
+                nexus_seed::owe_repoint(&seed).unwrap();
+            }
+            let mut replies = vec![
+                ("workspace list", ok(json!({"result": {"workspaces": []}}))),
+                ("pane list", ok(json!({"result": {"panes": []}}))),
+            ];
+            if seated {
+                replies.push(("agent list", ok(json!({"result": {"agents": []}}))));
+            }
+            replies.push(created());
+            if seated {
+                replies.push(("pane rename", ok(json!({"result": {}}))));
+            }
+            if launches {
+                replies.extend([
+                    ("pane run", ok(json!({"result": {}}))),
+                    (
+                        "agent list",
+                        ok(
+                            json!({"result": {"agents": [{"pane_id": "w1:p1", "agent_status": "idle"}]}}),
+                        ),
+                    ),
+                    ("agent rename", ok(json!({"result": {}}))),
+                    ("agent get", agent_at(1)),
+                    ("pane read", readable("ready\n")),
+                    ("agent prompt", ok(json!({"result": {}}))),
+                    ("agent get", agent_at(2)),
+                ]);
+            } else if seated {
+                replies.push(("pane run", failed("no such pane")));
+            }
+            let mut herdr = Scripted::new(replies);
+            let outcome = launch_project(
+                &mut herdr,
+                &config,
+                &config_path,
+                &config.projects["sandbox"],
+                &sandbox,
+                seated.then(|| &config.accounts["nexus-seat"]),
+                &empty_fleet(),
+                false,
+                false,
+                &NO_WAIT,
+            );
+            assert!(herdr.replies.is_empty(), "{case}: {:?}", herdr.calls);
+            let Outcome::Opened { message, seeded } = outcome else {
+                panic!("{case}: a fresh start must open a workspace");
+            };
+            assert_eq!(seeded, launches, "{case}: {message}");
+            assert!(seed.is_file(), "{case}: {message}");
+            assert_eq!(
+                nexus_seed::repoint_is_owed(&seed).unwrap(),
+                case == "unseeded",
+                "{case}: {message}"
+            );
+        }
+    }
+
+    /// Fails when an outcome is counted under another name, or when a run
+    /// without `--reseed` gets the new line.
+    #[test]
+    fn the_closing_line_counts_what_reseed_did() {
+        for (result, expected) in [
+            (
+                Reseed::Reloaded,
+                "reloaded 1 of 1; 0 already current, 0 refused, 0 failed, 0 not open",
+            ),
+            (
+                Reseed::Current,
+                "reloaded 0 of 1; 1 already current, 0 refused, 0 failed, 0 not open",
+            ),
+            (
+                Reseed::Refused,
+                "reloaded 0 of 1; 0 already current, 1 refused, 0 failed, 0 not open",
+            ),
+            (
+                Reseed::Failed,
+                "reloaded 0 of 1; 0 already current, 0 refused, 1 failed, 0 not open",
+            ),
+            (
+                Reseed::NotOpen,
+                "reloaded 0 of 1; 0 already current, 0 refused, 0 failed, 1 not open",
+            ),
+        ] {
+            let mut counts = ReseedCounts::default();
+            counts.add(result);
+            assert_eq!(closing_line(0, 1, Some(&counts)), expected);
+        }
+        assert_eq!(closing_line(2, 3, None), "opened 2 of 3");
     }
 
     #[test]

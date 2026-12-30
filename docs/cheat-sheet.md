@@ -17,6 +17,7 @@ and limits.
 
 | Command | What it shows or does | Run it when |
 |---|---|---|
+| `multiverse start <project>... --reseed` (or `--all --reseed`) | Rewrites a stale Nexus seed and prompts the open Nexus to read it. If the pane is blocked, on a dialog or half-typed, nothing is typed and the re-point stays owed: run it again. The last line counts `reloaded`, `already current`, `refused`, `failed` and `not open` ([owed re-points](configuration.md#owed-re-points)) | After an upgrade or a config change, or when `check` says a re-point is owed |
 | `multiverse start [<project>...] [--all] [--dashboard]` | Starts or focuses the current project's Nexus (or lists projects with a hint if outside any registered project); names or `--all` open selected projects. On the `multiverse` hub, opens an unfocused `board` tab and pane running `board --all --read-only` once by default; pass `--dashboard` (or set `[board].dashboard_tab`) to watch | Starting work in a project, after configuring, or after a reboot |
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards. On a tty, clears the screen before drawing and derives `--limit auto` height from the live window rows on every run | Any time you want to see the state of the fleet |
 | `herdr plugin action invoke multiverse-dashboard --plugin multiverse` | Focus the board pane if it is already open; otherwise print the board once and leave a shell prompt | You want a board pane you can refresh by running the command again |

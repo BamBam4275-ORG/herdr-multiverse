@@ -29,7 +29,7 @@
         "exit": 0,
         "stdout_contains": [
           "reseeded and re-pointed (sandbox-nexu-ne)",
-          "opened 0 of 1"
+          "reloaded 1 of 1; 0 already current, 0 refused, 0 failed, 0 not open"
         ]
       }
     },
@@ -43,7 +43,7 @@
         "exit": 0,
         "stdout_contains": [
           "already current — not re-pointed",
-          "opened 0 of 1"
+          "reloaded 0 of 1; 1 already current, 0 refused, 0 failed, 0 not open"
         ]
       }
     }

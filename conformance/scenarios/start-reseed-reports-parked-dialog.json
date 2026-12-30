@@ -35,7 +35,7 @@
           "RESEEDED",
           "sandbox-nexu-ne is parked on a dialog (trust dialog), so the session was NOT re-pointed",
           "clear it, then `multiverse start sandbox --reseed`",
-          "opened 0 of 1"
+          "reloaded 0 of 1; 0 already current, 1 refused, 0 failed, 0 not open"
         ]
       }
     }

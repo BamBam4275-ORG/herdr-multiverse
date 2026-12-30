@@ -446,7 +446,9 @@ screen is the common case — before its old session is reseeded; that
 pane is caught by the same generic blocked/dialog detection
 (`attention_reason`'s `press enter to continue`/`select an option`
 patterns) as a trust dialog, so expect to dismiss it by hand once per
-seat the same way.
+seat the same way. The re-point stays owed until then: `multiverse check`
+names the project, and `multiverse start <project> --reseed` sends it once
+the pane is clear ([Owed re-points](configuration.md#owed-re-points)).
 
 ### Upgrade to the latest release
 
