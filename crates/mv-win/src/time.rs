@@ -5,8 +5,9 @@ use std::mem::MaybeUninit;
 
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::System::Time::{
-    FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTimeEx,
-    DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID,
+    FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTime,
+    SystemTimeToTzSpecificLocalTimeEx, DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID,
+    TIME_ZONE_INFORMATION,
 };
 
 /// Seconds from 1601-01-01, where Windows starts counting, to 1970-01-01.
@@ -71,12 +72,15 @@ impl TimeZone {
     /// The date and the clock in this zone, `unix_seconds` after the start of
     /// 1970 in UTC, with the offset valid at that instant.
     ///
-    /// The `Ex` call is used because it takes the dynamic zone: the daylight
-    /// rules can differ from year to year. The older
-    /// [SystemTimeToTzSpecificLocalTime](https://learn.microsoft.com/en-us/windows/win32/api/timezoneapi/nf-timezoneapi-systemtimetotzspecificlocaltime)
-    /// takes one pair of dates and applies it to every year. With dynamic
-    /// daylight time disabled, Windows uses the dates in the zone itself, and
-    /// without dates there is no daylight time.
+    /// The daylight rules can differ from year to year, and only the `Ex` call
+    /// knows them. It looks them up by the zone's name and does not use the
+    /// dates in the zone itself, not even with dynamic daylight time disabled:
+    /// CI on Windows showed that, Microsoft's page does not say it. So a zone
+    /// without yearly rules, or without a name, goes to the older
+    /// [SystemTimeToTzSpecificLocalTime](https://learn.microsoft.com/en-us/windows/win32/api/timezoneapi/nf-timezoneapi-systemtimetotzspecificlocaltime),
+    /// which uses the zone's own dates for every year, and none if there are
+    /// none. That is the case when the user switched the adjustment for
+    /// daylight saving time off.
     ///
     /// Fails before 1601, where Windows starts counting, in UTC or local time.
     ///
@@ -104,15 +108,36 @@ impl TimeZone {
             return Err(io::Error::last_os_error());
         }
         let mut local = SYSTEMTIME::default();
-        // SAFETY: all three pointers are to live values of exactly the types
-        // this function reads and fills, and Windows keeps none of them.
-        let ok = unsafe {
-            SystemTimeToTzSpecificLocalTimeEx(&raw const self.0, &raw const utc, &raw mut local)
+        let ok = if self.0.DynamicDaylightTimeDisabled || self.0.TimeZoneKeyName[0] == 0 {
+            let zone = self.own_dates();
+            // SAFETY: all three pointers are to live values of exactly the
+            // types this function reads and fills, and Windows keeps none.
+            unsafe {
+                SystemTimeToTzSpecificLocalTime(&raw const zone, &raw const utc, &raw mut local)
+            }
+        } else {
+            // SAFETY: as above.
+            unsafe {
+                SystemTimeToTzSpecificLocalTimeEx(&raw const self.0, &raw const utc, &raw mut local)
+            }
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(LocalTime::new(&local))
+    }
+
+    /// The zone without its name and yearly rules.
+    fn own_dates(&self) -> TIME_ZONE_INFORMATION {
+        TIME_ZONE_INFORMATION {
+            Bias: self.0.Bias,
+            StandardName: self.0.StandardName,
+            StandardDate: self.0.StandardDate,
+            StandardBias: self.0.StandardBias,
+            DaylightName: self.0.DaylightName,
+            DaylightDate: self.0.DaylightDate,
+            DaylightBias: self.0.DaylightBias,
+        }
     }
 }
 
