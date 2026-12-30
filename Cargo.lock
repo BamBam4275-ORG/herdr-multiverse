@@ -939,6 +939,7 @@ name = "mv-core"
 version = "0.1.86"
 dependencies = [
  "crc32fast",
+ "mv-win",
  "regex",
  "rustix",
  "tempfile",

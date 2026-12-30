@@ -23,9 +23,13 @@ undocumented_unsafe_blocks = "deny"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
-    # Only for the FILE_PERSISTENT_ACLS and IO_REPARSE_TAG_* constants.
+    # Only for the FILE_PERSISTENT_ACLS, IO_REPARSE_TAG_* and ACCESS_*_ACE_TYPE
+    # constants.
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
