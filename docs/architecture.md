@@ -749,7 +749,7 @@ Remaining gaps: the operator must run `heavy suite-service install --yes` outsid
 
 The workspace forbids `unsafe`, and `forbid` cannot be overridden inside a crate, so `mv-win` has its own `[lints]` table. It allows `unsafe_code`, keeps every other workspace lint, and denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. Every public function is safe, and every `unsafe` block has a `SAFETY` comment naming what guarantees it. `scripts/ci/test_platform_gated_tests.py` checks that no other crate opts out and that the tables stay in step. The Linux clippy job sees an empty crate, so the Windows compile job runs clippy on `mv-win` for its Windows target.
 
-`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::write_atomic`, `atomic::write_atomic_with_mode`, `atomic::write_atomic_new`, `atomic::write_atomic_files_nofollow`, `atomic::remove_dir_tree_nofollow`, `atomic::create_owner_read_write_only`, `atomic::open_owned_regular`, `secure_open::open_regular`, `proc::run_bounded`, `proc::GroupChild` and the lock operations described below work; the other staged operations remain placeholders. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
+`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::write_atomic`, `atomic::write_atomic_with_mode`, `atomic::write_atomic_new`, `atomic::write_atomic_files_nofollow`, `atomic::remove_dir_tree_nofollow`, `atomic::create_owner_read_write_only`, `atomic::open_owned_regular`, `secure_open::open_regular`, `proc::run_bounded`, `proc::GroupChild` and the lock operations described below work; the other staged operations remain placeholders. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, or signalling processes. Operations that are infallible on Unix (`current_uid` and unreaped-group signals) are fallible on Windows; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
 
 #### Local time on Windows
 
@@ -855,6 +855,18 @@ The stores of `mv-state` keep files open, append to them and lock them, which th
 - **`secure_open::open_plain`** opens a file once and says whether the name was a file, a link, a folder or something else. `secure_open::file_stamp` gives the identity, length and times that a cache compares, and `secure_open::path_identity` the identity of what a path leads to.
 - **`folder::Folder`** exists only on Windows and stands in for `openat` and its relatives. It holds a folder and opens, creates, lists, publishes and removes plain files below it by name, with the rules of [Guarded folders on Windows](#guarded-folders-on-windows).
 - **`host::random_bytes` and `host::free_space`** ask the system.
+- **`private::belongs_to_another_user`** says whether somebody else owns an entry. On Windows, SYSTEM and Administrators are not somebody else: what an administrator creates can belong to that group.
+
+#### `mv-state` on Windows
+
+The files are the same on both systems, and either system reads what the other wrote; readers accept CR LF. What differs is what a file may be called, what a power loss can undo, and what is refused.
+
+- **File names.** A task id that Windows would change or take for a device, such as `t1.` or `nul`, is refused, and so is queueing an id that differs only in case from a waiting one. A name that must not collide is encoded instead: halt files and grants of the heavy queue write a capital letter as `%XX`, so `Alpha` and `alpha` stay two projects. Names on Unix do not change, and the halt reader decodes both forms.
+- **Paths.** Git prints `C:/a`, `canonicalize` gives `\\?\C:\a`, and stored records have whatever was current when they were written. The private module `names` brings them to one form before they are compared. The comparison still tells upper and lower case apart, and a path that Unix wrote never matches one on Windows.
+- **Links.** Every folder on the way to a private file must be a real one on a local drive. Unix follows links above the state folder; here a state folder or project behind a junction is refused.
+- **Power loss.** The contents of a file are flushed, and a replacement is written through. A name that was just created or removed can be lost or come back, because `atomic::flush_entries` can only answer `MayBeLost`.
+- **Lanes.** Creating and listing them, reading their status and a pruning preview work. **Removing one is refused** before anything is touched, and with it pruning and the cleanup after a merge. It is not settled yet what `git worktree remove` does to junctions, and Windows gives no list of the processes that work in a folder; that question is an error too, never "none".
+- **The heavy queue.** Tickets are locked as on Unix. A slot is held as described in [Heavy slots on Windows](#heavy-slots-on-windows). A slot that was cut off counts as held, so it shows as orphaned and lowers the pool's capacity. A holder record never has a `pgid`.
 
 #### Windows file locks
 
@@ -905,7 +917,7 @@ documentation.
 
 #### Heavy slots on Windows
 
-`mv_core::proc::suite` exists only on Windows. `heavy_store` and the `heavy` command do not use it yet; they still build only on Unix. The promise differs between the systems:
+`mv_core::proc::suite` exists only on Windows. There `heavy_store` takes and probes its slots with it, and `SlotGuard::into_slot` hands the slot to whoever starts the command. The `heavy` command does not do that yet; it still builds only on Unix. The promise differs between the systems:
 
 | | Unix | Windows |
 |---|---|---|

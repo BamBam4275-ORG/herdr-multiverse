@@ -43,6 +43,24 @@ pub fn open_file(path: &Path, append: bool) -> io::Result<File> {
     }
 }
 
+/// Make a file that is open for writing private, through its handle. The
+/// caller has checked that it is a plain file.
+///
+/// Windows refuses a file that belongs to another user (other than SYSTEM or
+/// Administrators), and a handle that may not change the access list: those of
+/// [`open_file`] and of `folder::Folder::open_or_create_file` may.
+pub fn restrict_open_file(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(windows)]
+    {
+        crate::lock::tighten(file, false)
+    }
+}
+
 /// Create one private folder. Its parent must exist; anything that already has
 /// the name is `AlreadyExists` and stays as it is.
 pub fn create_dir(path: &Path) -> io::Result<()> {
@@ -89,6 +107,30 @@ pub fn restrict_dir(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         crate::lock::set_owner_only(path)
+    }
+}
+
+/// Whether the entry belongs to somebody whom this user need not trust. A link
+/// is asked about itself.
+///
+/// On Unix that is every other user id. On Windows it is not SYSTEM and not
+/// Administrators: both can change anything of this user anyway, and what a
+/// program running as administrator creates can belong to the group.
+pub fn belongs_to_another_user(path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = std::fs::symlink_metadata(path)?.uid();
+        Ok(owner != rustix::process::geteuid().as_raw())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let entry = mv_win::open_for_access_query(path)?;
+        Ok(matches!(
+            mv_win::access_facts(entry.as_handle())?.owner,
+            mv_win::Owner::Other
+        ))
     }
 }
 
@@ -147,6 +189,23 @@ mod tests {
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
         assert_eq!(text, "whole\nnext\n");
+    }
+
+    /// Fails if this user's own entry counts as foreign, on Unix also if a
+    /// folder of root does not, or if a missing entry counts as either.
+    #[test]
+    fn only_what_somebody_else_owns_is_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(!belongs_to_another_user(dir.path()).unwrap());
+        assert!(!belongs_to_another_user(&file).unwrap());
+        #[cfg(unix)]
+        assert_eq!(
+            belongs_to_another_user(Path::new("/")).unwrap(),
+            !rustix::process::geteuid().is_root()
+        );
+        belongs_to_another_user(&dir.path().join("missing")).unwrap_err();
     }
 
     /// Fails if a missing folder is created loose, if an existing leaf stays

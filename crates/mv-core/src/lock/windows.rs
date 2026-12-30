@@ -120,7 +120,7 @@ pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
     mv_win::create_private_dir(path)
 }
 
-fn tighten(file: &File, folder: bool) -> io::Result<()> {
+pub(crate) fn tighten(file: &File, folder: bool) -> io::Result<()> {
     if !volume_facts(file.as_handle())?.enforces_access_lists {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,

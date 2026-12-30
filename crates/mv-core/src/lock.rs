@@ -38,7 +38,9 @@ use platform::{check_supported, create_private_dir};
 #[cfg(unix)]
 use unix::create_private_dir_all;
 #[cfg(windows)]
-pub(crate) use windows::{create_private_dir_all, open_to_look, open_unshared, set_owner_only};
+pub(crate) use windows::{
+    create_private_dir_all, open_to_look, open_unshared, set_owner_only, tighten,
+};
 
 /// The one conservative, process-wide default timeout every named lock in
 /// the Python original uses unless a caller asks for a shorter one in
@@ -400,6 +402,12 @@ fn tickets(dir: &Path) -> impl Iterator<Item = (u64, PathBuf)> {
 /// reserved far byte, so the contents stay readable for everyone meanwhile.
 pub fn try_lock_file(file: &File) -> io::Result<bool> {
     platform::try_lock_exclusive(file)
+}
+
+/// Give back the lock that [`try_lock_file`] took through this handle, or a copy
+/// of it, without waiting for the last copy to be closed.
+pub fn unlock_file(file: &File) -> io::Result<()> {
+    platform::unlock(file)
 }
 
 /// Whether another handle has the exclusive lock on an open file now. The

@@ -53,6 +53,12 @@
 //!
 //! The state directory must be on a local filesystem: `flock` over a network
 //! filesystem does not give these guarantees.
+//!
+//! On Windows the queue is the same, with the lock of `mv_core::lock` on each
+//! ticket. A slot is different, because no lock there can be inherited: its file
+//! is a slot of `mv_core::proc::suite`, and the wrapped command ends with its
+//! wrapper. A slot whose suite was cut off counts as held, so it shows as
+//! orphaned and leaves less capacity until that ends. No `pgid` is recorded.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -60,9 +66,6 @@ use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::{AsFd, BorrowedFd};
-#[cfg(test)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -70,13 +73,22 @@ use std::time::{Duration, Instant};
 
 use mv_config::load::HEAVY_SLOT_CAPACITY_MAX;
 use mv_config::roles::Role;
-use rustix::fs::{flock, statvfs, FlockOperation};
-use rustix::io::{fcntl_getfd, fcntl_setfd, Errno, FdFlags};
-use rustix::process::getpgrp;
+use mv_core::lock::{is_file_locked, try_lock_file};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::heavy_dir::QueueDir;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
+
+use platform::{process_group, slot_is_held, take_slot};
 
 /// Current on-disk schema of tickets and holder records. Additive optional
 /// fields keep this version; incompatible changes must bump it. Readers
@@ -268,7 +280,7 @@ pub fn tickets_dir(state_dir: &Path, pool: &str) -> PathBuf {
 }
 
 /// Whether `pool` is a safe pool label: 1-32 of `[a-z0-9-]`, starting with a
-/// letter or digit.
+/// letter or digit. On Windows a device name such as `nul` is not safe.
 pub fn is_valid_pool(pool: &str) -> bool {
     !pool.is_empty()
         && pool.len() <= POOL_MAX_LEN
@@ -276,6 +288,7 @@ pub fn is_valid_pool(pool: &str) -> bool {
         && pool
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && (cfg!(unix) || crate::names::is_plain_on_windows(pool))
 }
 
 // Capture every directory used by one operation. No path below heavy is
@@ -475,7 +488,9 @@ fn enqueue_with_caps(
     let name = ticket_name(seq, &record.request_id);
     let (staged, mut file) = dir.stage()?;
     let result = (|| -> Result<(), StoreError> {
-        flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
+        if !try_lock_file(&file)? {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
         file.write_all(&bytes)?;
         file.sync_all()?;
         dir.publish_ticket(&staged, &name)?;
@@ -505,7 +520,8 @@ fn enqueue_with_caps(
 pub struct FreeSpace {
     /// Path passed to the probe (the command's working directory).
     pub path: PathBuf,
-    /// `f_bavail * f_frsize` from `statvfs`.
+    /// `f_bavail * f_frsize` from `statvfs`, or what Windows says is left for
+    /// this user.
     pub available: u64,
 }
 
@@ -547,16 +563,10 @@ pub enum AdmitAttempt {
 
 /// `statvfs` free space available to unprivileged users on `path`'s volume.
 pub fn free_space(path: &Path) -> io::Result<FreeSpace> {
-    let stat = statvfs(path)?;
-    if stat.f_frsize == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "statvfs fragment size is 0",
-        ));
-    }
+    let available = mv_core::host::free_space(path)?;
     Ok(FreeSpace {
         path: path.to_path_buf(),
-        available: stat.f_bavail.saturating_mul(stat.f_frsize),
+        available,
     })
 }
 
@@ -904,15 +914,9 @@ impl Ticket {
                 continue;
             }
             let name = slot_name(self.pool(), index);
-            let file = queue
-                .root
-                .open_file(&name, true)?
-                .ok_or_else(|| invalid(&format!("{name} disappeared")))?;
-            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {}
-                Err(Errno::AGAIN) | Err(Errno::ACCESS) => continue,
-                Err(errno) => return Err(io::Error::from(errno).into()),
-            }
+            let Some(slot) = take_slot(&self.state_dir, &queue.root, &name)? else {
+                continue;
+            };
             let holder = HolderRecord {
                 schema_version: SCHEMA_VERSION,
                 request_id: self.record.request_id.clone(),
@@ -922,22 +926,23 @@ impl Ticket {
                 role: self.record.role.clone(),
                 label: Some(self.record.label.clone()),
                 pid: Some(self.record.pid),
-                pgid: u32::try_from(getpgrp().as_raw_nonzero().get())
-                    .ok()
-                    .filter(|pgid| *pgid > 1),
+                pgid: process_group(),
                 cwd: std::env::current_dir()
                     .ok()
                     .and_then(|cwd| cwd.to_str().map(str::to_owned))
                     .filter(|cwd| !bad_text(cwd)),
             };
             let name = holder_name(self.pool(), index);
-            // On failure `file` is dropped, its only descriptor, so the slot is
+            // On failure `slot` is dropped, its only descriptor, so the slot is
             // released before the error returns.
             queue.root.write(&name, &holder_bytes(&holder)?)?;
             return Ok(AdmitAttempt::Admitted(SlotGuard {
-                file,
+                slot,
+                #[cfg(unix)]
                 state_dir: self.state_dir.clone(),
+                #[cfg(unix)]
                 holder_name: name,
+                #[cfg(unix)]
                 holder: Box::new(holder),
             }));
         }
@@ -964,47 +969,19 @@ impl Drop for Ticket {
 /// An admitted slot. Dropping it only *closes* this descriptor and never
 /// unlocks explicitly: `flock` belongs to the open file description, so an
 /// explicit unlock would also release the copy a still-running child
-/// inherited. The slot is free once every descriptor to it is closed.
+/// inherited. The slot is free once every descriptor to it is closed. On Windows
+/// the command is started from the slot itself: `SlotGuard::into_slot`.
 #[derive(Debug)]
 pub struct SlotGuard {
-    file: File,
+    slot: platform::HeldSlot,
+    // The rest is for `record_pgid`.
+    #[cfg(unix)]
     state_dir: PathBuf,
+    #[cfg(unix)]
     holder_name: String,
     // Boxed so `AdmitAttempt::Admitted` stays small.
+    #[cfg(unix)]
     holder: Box<HolderRecord>,
-}
-
-impl SlotGuard {
-    /// Replace the holder record's `pgid` with the group the wrapper just
-    /// started the command in (`Command::process_group(0)`), so an orphan
-    /// left by that command is attributed to its own group. Only this
-    /// slot's owner writes its holder record, and the write is an atomic
-    /// rename, so no lock is taken. Attribution only: the slot's liveness is
-    /// still its `flock`, and nothing here probes or signals the group.
-    pub fn record_pgid(&mut self, pgid: u32) -> Result<(), StoreError> {
-        if pgid <= 1 {
-            return Err(invalid("invalid process group"));
-        }
-        let mut holder = (*self.holder).clone();
-        holder.pgid = Some(pgid);
-        let queue = Queue::open(&self.state_dir, false)?
-            .ok_or_else(|| invalid("heavy directory disappeared"))?;
-        queue
-            .root
-            .write(&self.holder_name, &holder_bytes(&holder)?)?;
-        *self.holder = holder;
-        Ok(())
-    }
-
-    /// Clear `FD_CLOEXEC` so a child spawned after this call inherits the
-    /// slot and keeps it held until it exits. The flag is per-descriptor and
-    /// process-wide, so any child spawned from any thread afterwards inherits
-    /// it too; call it immediately before spawning the wrapped command.
-    pub fn inheritable_fd(&self) -> io::Result<BorrowedFd<'_>> {
-        let flags = fcntl_getfd(&self.file)?;
-        fcntl_setfd(&self.file, flags.difference(FdFlags::CLOEXEC))?;
-        Ok(self.file.as_fd())
-    }
 }
 
 /// Read-only view of every pool found on disk, sorted by pool name.
@@ -1199,7 +1176,7 @@ fn snapshot_pool(
     let mut orphans = Vec::new();
     let mut held = 0u32;
     for index in list_slot_indices(root, pool)? {
-        if probe_file(root.open_file(&slot_name(pool, index), false)?)? != Some(true) {
+        if !slot_is_held(state_dir, root, &slot_name(pool, index))? {
             continue;
         }
         held += 1;
@@ -1312,7 +1289,20 @@ fn grant_name(project: &str) -> Result<String, StoreError> {
     if !mv_core::id::is_valid_identifier(project) {
         return Err(invalid("invalid grant project name"));
     }
+    // Windows does not tell upper and lower case apart in a file name.
+    if cfg!(windows) {
+        return Ok(format!("{}.json", crate::names::encode(project, true)));
+    }
     Ok(format!("{project}.json"))
+}
+
+/// The project whose grant [`grant_name`] calls `name`.
+fn granted_project(name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".json")?;
+    if cfg!(windows) {
+        return crate::names::decode(stem).ok();
+    }
+    Some(stem.to_string())
 }
 
 #[cfg(test)]
@@ -1374,7 +1364,11 @@ pub fn revoke_grant(state_dir: &Path, project: &str) -> Result<(), StoreError> {
 
 fn remove_grant_file(dir: &QueueDir, name: &str) -> io::Result<()> {
     dir.remove(name)?;
-    dir.sync()
+    // Windows cannot be asked to make the removal survive a loss of power. A
+    // grant that comes back still ends at its expiry.
+    #[cfg(unix)]
+    dir.sync()?;
+    Ok(())
 }
 
 // Cleanup shares the caller's pinned grants descriptor and queue mutex.
@@ -1423,11 +1417,10 @@ pub fn active_grants(state_dir: &Path) -> Result<BTreeMap<String, ProjectGrant>,
             dir.open_file(&name, false)?;
             continue;
         }
-        let project = name
-            .strip_suffix(".json")
+        let project = granted_project(&name)
             .ok_or_else(|| invalid(&format!("invalid grant filename grants/{name}")))?;
-        if let Some(grant) = read_grant_locked(Some(dir), project)? {
-            grants.insert(project.to_string(), grant);
+        if let Some(grant) = read_grant_locked(Some(dir), &project)? {
+            grants.insert(project, grant);
         }
     }
     Ok(grants)
@@ -1473,7 +1466,7 @@ fn locked_slots(
 ) -> Result<Vec<SlotProbe>, StoreError> {
     let mut locked = Vec::new();
     for index in list_slot_indices(root, pool)? {
-        if probe_file(root.open_file(&slot_name(pool, index), false)?)? != Some(true) {
+        if !slot_is_held(state_dir, root, &slot_name(pool, index))? {
             continue;
         }
         locked.push(SlotProbe {
@@ -1562,10 +1555,10 @@ fn reap_pool(dir: &QueueDir) -> Result<Vec<TicketName>, StoreError> {
         let Some(file) = dir.open_file(&ticket.name, false)? else {
             continue;
         };
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => dir.remove(&ticket.name)?,
-            Err(Errno::AGAIN) | Err(Errno::ACCESS) => live.push(ticket),
-            Err(errno) => return Err(io::Error::from(errno).into()),
+        if try_lock_file(&file)? {
+            dir.remove(&ticket.name)?;
+        } else {
+            live.push(ticket);
         }
     }
     Ok(live)
@@ -1579,6 +1572,8 @@ fn probe_locked(path: &Path) -> Result<Option<bool>, StoreError> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // Windows' sharing violation: somebody has it open for themself alone.
+        Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => return Ok(Some(true)),
         Err(error) => return Err(error.into()),
     };
     probe_file(Some(file))
@@ -1586,14 +1581,7 @@ fn probe_locked(path: &Path) -> Result<Option<bool>, StoreError> {
 
 fn probe_file(file: Option<File>) -> Result<Option<bool>, StoreError> {
     let Some(file) = file else { return Ok(None) };
-    match flock(&file, FlockOperation::NonBlockingLockShared) {
-        Ok(()) => {
-            let _ = flock(&file, FlockOperation::Unlock);
-            Ok(Some(false))
-        }
-        Err(Errno::AGAIN) | Err(Errno::ACCESS) => Ok(Some(true)),
-        Err(errno) => Err(io::Error::from(errno).into()),
-    }
+    Ok(Some(is_file_locked(&file)?))
 }
 
 /// A holder record, failing closed: anything but a valid record is
@@ -1727,13 +1715,23 @@ fn invalid(message: &str) -> StoreError {
     StoreError::Invalid(message.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "../../../tests/support/non_utf8_names.rs"]
 mod non_utf8_names;
+
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::assert_mode;
+    #[cfg(unix)]
+    use rustix::fs::{flock, FlockOperation};
+    #[cfg(unix)]
+    use rustix::io::{fcntl_getfd, fcntl_setfd, FdFlags};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
     use std::thread;
@@ -1750,6 +1748,50 @@ mod tests {
         enqueue(dir, "local", meta(label)).unwrap()
     }
 
+    /// Hold the slot file at `path` as another process would.
+    #[cfg(unix)]
+    fn hold_slot(path: &Path) -> platform::HeldSlot {
+        let slot = File::create(path).unwrap();
+        flock(&slot, FlockOperation::NonBlockingLockExclusive).unwrap();
+        slot
+    }
+
+    #[cfg(windows)]
+    fn hold_slot(path: &Path) -> platform::HeldSlot {
+        use mv_core::proc::suite::{Slot, TakeSlot};
+        match Slot::try_take(path).unwrap() {
+            TakeSlot::Taken(slot) => slot,
+            other => panic!("the slot is not free: {other:?}"),
+        }
+    }
+
+    /// Drop the guard, but not what still holds its slot: on Unix the open file
+    /// description, as a wrapped child inherits it, and on Windows the slot.
+    fn outlive(guard: SlotGuard) -> platform::HeldSlot {
+        #[cfg(unix)]
+        {
+            guard.slot.try_clone().unwrap()
+        }
+        #[cfg(windows)]
+        {
+            guard.into_slot()
+        }
+    }
+
+    /// Whether the slot file at `path` is held; `None` if it is missing.
+    fn slot_lock(path: &Path) -> Option<bool> {
+        #[cfg(unix)]
+        {
+            probe_locked(path).unwrap()
+        }
+        #[cfg(windows)]
+        {
+            use mv_core::proc::suite::{slot_state, SlotState};
+            path.exists()
+                .then(|| slot_state(path).unwrap() != SlotState::Free)
+        }
+    }
+
     fn project_meta(project: &str) -> TicketMeta {
         TicketMeta {
             project: Some(project.to_string()),
@@ -1758,6 +1800,12 @@ mod tests {
     }
 
     // Capture mode, listing and bytes, including nested and dot entries.
+    //
+    // Unix only, like all that follows down to `enqueue_does_not_overwrite_...`:
+    // these change the queue through a hook in the middle of an open, or need
+    // plain links, FIFOs, modes and names that are not UTF-8.
+    // `heavy_dir_windows` and `windows_tests` have the cases Windows can have.
+    #[cfg(unix)]
     fn canary_image(root: &Path) -> Vec<(PathBuf, u32, Option<Vec<u8>>)> {
         std::iter::once(root.to_path_buf())
             .chain(tree(root))
@@ -1773,6 +1821,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn outside_canary(root: &Path) -> PathBuf {
         let outside = root.join("outside");
         fs::create_dir_all(outside.join("local")).unwrap();
@@ -1782,6 +1831,7 @@ mod tests {
         outside
     }
 
+    #[cfg(unix)]
     fn assert_refused<T>(result: Result<T, StoreError>, entry: &str) {
         let error = match result {
             Ok(_) => panic!("accepted hostile {entry}"),
@@ -1793,6 +1843,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_queue_directories_are_refused_without_touching_canaries() {
         use std::os::unix::fs::symlink;
@@ -1834,6 +1885,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_heavy_anchor_is_refused_without_chmod() {
         let temp = tempfile::tempdir().unwrap();
@@ -1849,6 +1901,7 @@ mod tests {
 
     // All file kinds run in a bounded child. Reverting O_NONBLOCK must fail
     // the parent assertion instead of hanging the entire test process on a FIFO.
+    #[cfg(unix)]
     #[test]
     fn hostile_queue_files_are_refused_without_hanging() {
         const FLAG: &str = "MV_HEAVY_HOSTILE_FILES_TEST";
@@ -1891,6 +1944,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn hostile_file_cases() {
         for kind in ["symlink", "hardlink", "fifo", "directory"] {
             for entry in [
@@ -1986,8 +2040,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct DirectoryHook;
 
+    #[cfg(unix)]
     impl Drop for DirectoryHook {
         fn drop(&mut self) {
             crate::heavy_dir::AFTER_OPEN.with(|hook| *hook.borrow_mut() = None);
@@ -1995,6 +2051,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn swap_directory_after_open(state: &Path, entry: &str, outside: &Path) -> DirectoryHook {
         let path = heavy_dir(state).join(entry);
         let saved = heavy_dir(state).join("saved");
@@ -2013,6 +2070,7 @@ mod tests {
         DirectoryHook
     }
 
+    #[cfg(unix)]
     #[test]
     fn directory_swaps_keep_enqueue_and_drop_on_the_opened_directory() {
         for entry in ["tickets", "tickets/local"] {
@@ -2037,6 +2095,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn directory_swaps_keep_admission_and_reaping_on_the_opened_directory() {
         let temp = tempfile::tempdir().unwrap();
@@ -2063,6 +2122,7 @@ mod tests {
         assert_eq!(canary_image(&outside), before);
     }
 
+    #[cfg(unix)]
     #[test]
     fn directory_swaps_keep_grant_writes_reads_and_expiry_in_the_opened_directory() {
         for action in ["set", "revoke", "active"] {
@@ -2104,6 +2164,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn directory_swaps_keep_snapshot_reads_in_the_opened_directory() {
         let temp = tempfile::tempdir().unwrap();
@@ -2124,6 +2185,7 @@ mod tests {
         assert_eq!(canary_image(&outside), before);
     }
 
+    #[cfg(unix)]
     fn write_non_utf8_root_entry(state: &Path) {
         use std::os::unix::ffi::OsStrExt;
         fs::write(
@@ -2133,6 +2195,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn unrelated_directories_and_dot_pool_names_do_not_block_operations_skips_when_unavailable() {
         let mut output = Vec::new();
@@ -2142,6 +2205,7 @@ mod tests {
         assert_eq!(output, b"skipping: non-UTF-8 filenames unavailable\n");
     }
 
+    #[cfg(unix)]
     #[test]
     fn unrelated_directories_and_dot_pool_names_do_not_block_operations() {
         unrelated_directories_and_dot_pool_names_do_not_block_operations_with_probe(
@@ -2149,6 +2213,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn unrelated_directories_and_dot_pool_names_do_not_block_operations_with_probe(
         skip: impl FnOnce() -> bool,
     ) {
@@ -2182,6 +2247,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_skips_dot_pool_names_and_non_utf8_root_names_skips_when_unavailable() {
         let mut output = Vec::new();
@@ -2191,6 +2257,7 @@ mod tests {
         assert_eq!(output, b"skipping: non-UTF-8 filenames unavailable\n");
     }
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_skips_dot_pool_names_and_non_utf8_root_names() {
         snapshot_skips_dot_pool_names_and_non_utf8_root_names_with_probe(
@@ -2198,6 +2265,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn snapshot_skips_dot_pool_names_and_non_utf8_root_names_with_probe(
         skip: impl FnOnce() -> bool,
     ) {
@@ -2219,6 +2287,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn vanished_or_republished_records_do_not_abort_snapshot_or_admission() {
         use std::sync::atomic::AtomicBool;
@@ -2280,6 +2349,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn enqueue_does_not_overwrite_a_ticket_name_created_before_publication() {
         use std::sync::atomic::AtomicBool;
@@ -2335,11 +2405,11 @@ mod tests {
             let state = temp.path().join("state");
             let ticket = queue(&state, "live");
             let relative = match entry {
-                "ticket" => PathBuf::from("tickets/local").join(&ticket.name),
+                "ticket" => Path::new("tickets").join("local").join(&ticket.name),
                 "holder" => PathBuf::from("local.holder.json"),
                 "grant" => {
                     set_grant(&state, "alpha", 1, 0, Duration::from_secs(60)).unwrap();
-                    PathBuf::from("grants/alpha.json")
+                    Path::new("grants").join("alpha.json")
                 }
                 _ => unreachable!(),
             };
@@ -2350,7 +2420,9 @@ mod tests {
                 .open(heavy_dir(&state).join(&relative))
                 .unwrap();
             // A sparse file must be rejected before allocating for its size.
-            file.set_len(1 << 32).unwrap();
+            // Windows would give it real clusters, so a smaller one has to do.
+            file.set_len(if cfg!(windows) { 1 << 20 } else { 1 << 32 })
+                .unwrap();
             let error = if entry == "grant" {
                 active_grants(&state).unwrap_err()
             } else {
@@ -2629,9 +2701,7 @@ mod tests {
         let mut a = queue(dir.path(), "a");
         let mut b = queue(dir.path(), "b");
         let guard = a.try_admit(1).unwrap().unwrap();
-        // The same open file description, as a wrapped child would inherit.
-        let inherited = guard.file.try_clone().unwrap();
-        drop(guard);
+        let inherited = outlive(guard);
         drop(a);
         assert!(
             b.try_admit(1).unwrap().is_none(),
@@ -2664,8 +2734,7 @@ mod tests {
         .unwrap();
         let request_id = a.request_id().to_string();
         let guard = a.try_admit(1).unwrap().unwrap();
-        let inherited = guard.file.try_clone().unwrap();
-        drop(guard);
+        let inherited = outlive(guard);
         drop(a);
         let pool = &snapshot(dir.path()).unwrap().pools[0];
         assert!(pool.orphaned);
@@ -2679,8 +2748,13 @@ mod tests {
         assert_eq!(holder.role.as_deref(), Some("builder"));
         assert_eq!(holder.label.as_deref(), Some("cargo test"));
         assert_eq!(holder.pid, Some(std::process::id()));
-        let own_group = getpgrp().as_raw_nonzero().get() as u32;
-        assert_eq!(holder.pgid, Some(own_group).filter(|pgid| *pgid > 1));
+        #[cfg(unix)]
+        {
+            let own_group = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
+            assert_eq!(holder.pgid, Some(own_group).filter(|pgid| *pgid > 1));
+        }
+        #[cfg(windows)]
+        assert_eq!(holder.pgid, None);
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(holder.cwd.as_deref(), cwd.to_str());
         drop(inherited);
@@ -2694,8 +2768,7 @@ mod tests {
     fn an_old_format_holder_record_still_reads_without_attribution() {
         let dir = tempfile::tempdir().unwrap();
         let ticket = queue(dir.path(), "live");
-        let slot = File::create(slot_path(dir.path(), "local")).unwrap();
-        flock(&slot, FlockOperation::LockExclusive).unwrap();
+        let _slot = hold_slot(&slot_path(dir.path(), "local"));
         let stamp = mv_core::time::now_stamp();
         let old = |request_id: &str| {
             format!(
@@ -2736,6 +2809,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows has neither process groups nor a slot to inherit.
+    #[cfg(unix)]
     #[test]
     fn record_pgid_replaces_only_the_recorded_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -2795,10 +2870,12 @@ mod tests {
         let waiter_bytes = extend(&waiter.path);
         let pool = &snapshot(state).unwrap().pools[0];
         assert_eq!(pool.waiting[0].ticket, *waiter.record());
+        #[cfg_attr(windows, allow(unused_mut, unused_variables))]
         let mut admitted = waiter
             .try_admit(2)
             .unwrap()
             .expect("grant permits admission");
+        #[cfg(unix)]
         admitted.record_pgid(424_242).unwrap();
         assert_eq!(snapshot(state).unwrap().pools[0].holders.len(), 2);
 
@@ -2889,17 +2966,19 @@ mod tests {
         }
     }
 
+    // Unix only: Windows has neither process groups nor a slot to inherit.
+    #[cfg(unix)]
     #[test]
     fn inheritable_fd_clears_close_on_exec() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");
         let guard = a.try_admit(1).unwrap().unwrap();
-        assert!(fcntl_getfd(&guard.file).unwrap().contains(FdFlags::CLOEXEC));
+        assert!(fcntl_getfd(&guard.slot).unwrap().contains(FdFlags::CLOEXEC));
         let fd = guard.inheritable_fd().unwrap();
         assert!(!fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
         assert!(fcntl_getfd(&a._file).unwrap().contains(FdFlags::CLOEXEC));
         // Re-mark it so a helper spawned by a concurrent test cannot inherit it.
-        fcntl_setfd(&guard.file, FdFlags::CLOEXEC).unwrap();
+        fcntl_setfd(&guard.slot, FdFlags::CLOEXEC).unwrap();
     }
 
     #[test]
@@ -2955,8 +3034,7 @@ mod tests {
     fn snapshot_reports_remote_slot_before_and_after_holder_publication() {
         let dir = tempfile::tempdir().unwrap();
         let ticket = enqueue(dir.path(), "remote", meta("remote-job")).unwrap();
-        let slot = File::create(slot_path(dir.path(), "remote")).unwrap();
-        flock(&slot, FlockOperation::LockExclusive).unwrap();
+        let _slot = hold_slot(&slot_path(dir.path(), "remote"));
 
         // Admission locks the slot before publishing its holder record.
         // Model both a first admission and reuse of a previous holder's slot.
@@ -3087,7 +3165,7 @@ mod tests {
     #[test]
     fn damaged_ticket_and_holder_states_fail_closed_naming_the_file() {
         let dir = crate::gauge::target_tempdir();
-        let state = dir.path().canonicalize().unwrap();
+        let state = crate::names::canonical(dir.path()).unwrap();
         let state = state.as_path();
         let mut held = queue(state, "held");
         let guard = held.try_admit(1).unwrap().expect("first ticket admits");
@@ -3165,10 +3243,9 @@ mod tests {
         ] {
             fs::write(&elsewhere, good).unwrap();
             fs::remove_file(&path).unwrap();
-            std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+            crate::testing::link(&elsewhere, &path);
             expect_named("symlink", named);
-            assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
-            fs::remove_file(&path).unwrap();
+            crate::testing::unlink(&path);
             fs::create_dir(&path).unwrap();
             expect_named("directory", named);
             fs::remove_dir(&path).unwrap();
@@ -3180,20 +3257,21 @@ mod tests {
         let ticket_name = a.path.file_name().unwrap().to_str().unwrap().to_string();
         assert_eq!(snapshot(state).unwrap().pools[0].waiting.len(), 1);
 
-        if crate::gauge::mode_000_is_readable(state) {
-            eprintln!(
-                "note: skipping heavy-store mode-000 cases; this process reads mode-000 files"
-            );
-            drop((a, guard, held));
-            return;
+        let mut unreadable = vec![(holder.clone(), "local.holder.json")];
+        // Windows cannot open a file for this process alone that its ticket has
+        // open already.
+        if cfg!(unix) {
+            unreadable.push((a.path.clone(), ticket_name.as_str()));
         }
-        for (path, named) in [
-            (a.path.clone(), ticket_name.as_str()),
-            (holder.clone(), "local.holder.json"),
-        ] {
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        for (path, named) in unreadable {
+            let Some(closed) = crate::testing::Unreadable::new(&path) else {
+                eprintln!(
+                    "note: skipping heavy-store mode-000 cases; this process reads mode-000 files"
+                );
+                break;
+            };
             let error = snapshot(state).unwrap_err();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            drop(closed);
             assert!(error.to_string().contains(named), "mode 000: {error}");
         }
         drop((a, guard, held));
@@ -3239,12 +3317,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");
         let _guard = a.try_admit(1).unwrap().unwrap();
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&heavy_dir(dir.path())), 0o700);
-        assert_eq!(mode(&tickets_dir(dir.path(), "local")), 0o700);
-        assert_eq!(mode(&a.path), 0o600);
-        assert_eq!(mode(&slot_path(dir.path(), "local")), 0o600);
-        assert_eq!(mode(&holder_path(dir.path(), "local")), 0o600);
+        assert_mode(&heavy_dir(dir.path()), 0o700);
+        assert_mode(&tickets_dir(dir.path(), "local"), 0o700);
+        assert_mode(&a.path, 0o600);
+        assert_mode(&slot_path(dir.path(), "local"), 0o600);
+        assert_mode(&holder_path(dir.path(), "local"), 0o600);
     }
 
     #[test]
@@ -3270,7 +3347,7 @@ mod tests {
         assert!(!lock_path.exists());
 
         let file = File::create(&lock_path).unwrap();
-        flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(try_lock_file(&file).unwrap());
         let projected = project_pools(dir.path(), &heavy).unwrap();
         assert_eq!(projected[0].held, 1);
         assert!(!projected[0].orphaned);
@@ -3301,11 +3378,10 @@ mod tests {
         };
         let mut a = queue(dir.path(), "a");
         let guard = a.try_admit(1).unwrap().unwrap();
-        let inherited = guard.file.try_clone().unwrap();
-        drop(guard);
+        let inherited = outlive(guard);
         drop(a);
         let host = File::create(&lock_path).unwrap();
-        flock(&host, FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(try_lock_file(&host).unwrap());
 
         let projected = project_pools(dir.path(), &heavy).unwrap();
         assert_eq!(projected.len(), 1);
@@ -3359,6 +3435,7 @@ mod tests {
             .and_then(|raw| raw.parse().ok())
             .unwrap_or(1);
         let mut ticket = enqueue(&state, "local", meta(&format!("helper-{mode}"))).unwrap();
+        #[cfg(unix)]
         let mut inheritor = None;
         let _guard = match mode.as_str() {
             "wait" => None,
@@ -3367,6 +3444,7 @@ mod tests {
                     .try_admit(capacity)
                     .unwrap()
                     .expect("helper is the head");
+                #[cfg(unix)]
                 if mode == "hold-inherit" {
                     guard.inheritable_fd().unwrap();
                     // The parent kills this helper first, so this child
@@ -3391,6 +3469,7 @@ mod tests {
         };
         fs::write(&ready, b"").unwrap();
         wait_while_present(&hold);
+        #[cfg(unix)]
         if let Some(mut inheritor) = inheritor {
             let _ = inheritor.wait();
         }
@@ -3480,6 +3559,23 @@ mod tests {
             self.child.wait().unwrap();
         }
 
+        /// [`Self::kill`]. Microsoft gives no time by which the locks of a killed
+        /// process are gone, so there also wait until only this many slots are
+        /// held and this many tickets wait.
+        fn kill_until_dead(&mut self, state: &Path, held: u32, waiting: usize) {
+            self.kill();
+            if cfg!(windows) {
+                until(
+                    || {
+                        let pool = &snapshot(state).unwrap().pools[0];
+                        (pool.held, pool.waiting.len()) == (held, waiting)
+                    },
+                    "the locks of a killed process stay",
+                );
+            }
+        }
+
+        #[cfg(unix)]
         fn release(&self) {
             let _ = fs::remove_file(&self.hold);
         }
@@ -3509,7 +3605,7 @@ mod tests {
         assert_eq!(pool.held, 1);
         assert!(!pool.orphaned);
         assert_eq!(pool.holders[0].ticket.pid, helper.pid());
-        helper.kill();
+        helper.kill_until_dead(dir.path(), 0, 1);
         assert_eq!(
             live_ticket_files(dir.path()),
             2,
@@ -3534,7 +3630,7 @@ mod tests {
         let mut c = queue(dir.path(), "c");
         let guard = a.try_admit(1).unwrap().unwrap();
         assert_eq!(snapshot(dir.path()).unwrap().pools[0].waiting.len(), 2);
-        helper.kill();
+        helper.kill_until_dead(dir.path(), 1, 1);
         assert_eq!(snapshot(dir.path()).unwrap().pools[0].waiting.len(), 1);
         drop(guard);
         drop(a);
@@ -3546,6 +3642,8 @@ mod tests {
         assert_eq!(live_ticket_files(dir.path()), 1);
     }
 
+    // Unix only: Windows has neither process groups nor a slot to inherit.
+    #[cfg(unix)]
     #[test]
     fn a_child_that_inherited_the_slot_keeps_it_until_it_exits() {
         let dir = tempfile::tempdir().unwrap();
@@ -3636,7 +3734,7 @@ mod tests {
     fn wait_for_slot_release(state: &Path, index: u32) {
         let slot = slot_path_at(state, "local", index);
         until(
-            || probe_locked(&slot).unwrap() == Some(false),
+            || slot_lock(&slot) == Some(false),
             &format!(
                 "{} still locked after its guard and ticket dropped",
                 slot.display()
@@ -3660,8 +3758,7 @@ mod tests {
         let _guard_h2 = h2.try_admit(2).unwrap().expect("h2 holds slot 1");
         let h1_id = h1.request_id().to_string();
         let h1_ticket = h1.path.clone();
-        let lingering = guard_h1.file.try_clone().unwrap();
-        drop(guard_h1);
+        let lingering = outlive(guard_h1);
         drop(h1);
         // On disk right after the drop: the ticket is gone, slot 0's holder
         // record is stale but still names h1, and the slot is still locked
@@ -3670,10 +3767,7 @@ mod tests {
         assert_eq!(live_ticket_files(dir.path()), 3);
         let holder = parse_holder(&fs::read(holder_path(dir.path(), "local")).unwrap()).unwrap();
         assert_eq!(holder.request_id, h1_id);
-        assert_eq!(
-            probe_locked(&slot_path(dir.path(), "local")).unwrap(),
-            Some(true)
-        );
+        assert_eq!(slot_lock(&slot_path(dir.path(), "local")), Some(true));
         assert!(waiter_b.try_admit(2).unwrap().is_none(), "b jumped a");
         assert!(
             waiter_a.try_admit(2).unwrap().is_none(),
@@ -3745,14 +3839,7 @@ mod tests {
     fn snapshot_discovers_a_pool_from_slot_k_files_without_naming_it_slot_k() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(heavy_dir(dir.path())).unwrap();
-        let slot = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .open(slot_path_at(dir.path(), "local", 1))
-            .unwrap();
-        flock(&slot, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let slot = hold_slot(&slot_path_at(dir.path(), "local", 1));
         let snap = snapshot(dir.path()).unwrap();
         assert_eq!(snap.pools.len(), 1);
         assert_eq!(snap.pools[0].pool, "local");
@@ -3819,7 +3906,7 @@ mod tests {
         let mut b = queue(dir.path(), "b");
         assert!(b.try_admit(2).unwrap().is_none());
         assert_eq!(snapshot(dir.path()).unwrap().pools[0].held, 2);
-        helper.kill();
+        helper.kill_until_dead(dir.path(), 1, 1);
         assert!(
             b.try_admit(2).unwrap().is_some(),
             "killed holder's slot stayed held under capacity 2"

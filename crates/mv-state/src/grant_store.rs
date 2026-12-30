@@ -513,18 +513,31 @@ fn save_staged(
     let dir = path
         .parent()
         .ok_or_else(|| invalid("missing state directory"))?;
-    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-    write(staged.as_file_mut(), &bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        write(staged.as_file_mut(), &bytes)?;
         staged
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
+        staged.as_file().sync_all()?;
+        staged.persist(path).map_err(|error| error.error)?;
+        mv_core::atomic::fsync_dir(dir)?;
     }
-    staged.as_file().sync_all()?;
-    staged.persist(path).map_err(|error| error.error)?;
-    mv_core::atomic::fsync_dir(dir)?;
+    #[cfg(windows)]
+    {
+        // Private from its creation, and the rename is written through.
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("missing state file name"))?;
+        let folder = mv_core::folder::Folder::open(dir)?;
+        let (mut file, staged) = folder.stage()?;
+        write(&mut file, &bytes)?;
+        file.sync_all()?;
+        folder.publish(&staged, name, true)?;
+    }
     Ok(())
 }
 
@@ -1073,14 +1086,7 @@ mod tests {
         expected.push(b'\n');
         assert_eq!(bytes, expected);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
+        crate::testing::assert_mode(&path, 0o600);
     }
 
     #[test]

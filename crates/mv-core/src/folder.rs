@@ -202,6 +202,16 @@ impl Folder {
         }
     }
 
+    /// Remove whatever has the name, and for a real folder everything in it. A
+    /// link of any kind is removed itself; nothing where it leads is touched. A
+    /// folder is emptied and removed through the handle that proved it is one.
+    ///
+    /// The first entry that cannot be removed ends this, with what is left in
+    /// place. An entry that is already gone is an error, too.
+    pub fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
+        remove_tree(&self.held, &EntryName::new(name)?)
+    }
+
     /// Whether `file` is a regular file whose only name is `name` in here.
     /// `false` means that the name was removed or given to something else.
     fn verify(&self, name: &str, file: &File) -> io::Result<bool> {
@@ -254,6 +264,28 @@ impl Deref for Staged {
     fn deref(&self) -> &str {
         &self.name
     }
+}
+
+fn remove_tree(above: &Directory, name: &EntryName) -> io::Result<()> {
+    let folder = patiently(name, || {
+        let entry = above.open_entry_to_remove(name)?;
+        if mv_win::reparse_tag(entry.as_handle())?.is_none()
+            && mv_win::disk_kind(entry.as_handle())? == DiskKind::Directory
+        {
+            // Listing it takes more rights than a file might grant, so it is
+            // opened again, and that handle is looked at too.
+            drop(entry);
+            return real_folder(above.open_directory_for(name, DirectoryUse::Remove)).map(Some);
+        }
+        mv_win::remove_entry(entry.as_handle()).map(|()| None)
+    })?;
+    let Some(folder) = folder else {
+        return Ok(());
+    };
+    for name in folder.names()? {
+        remove_tree(&folder, &name)?;
+    }
+    patiently(name, || mv_win::remove_entry(folder.as_handle()))
 }
 
 fn not_plain(name: &str) -> io::Error {
@@ -354,6 +386,37 @@ mod tests {
             folder.child_or_create(name, FolderUse::Look).unwrap_err();
         }
         assert_eq!(folder.names().unwrap().len(), 4);
+        assert_eq!(
+            fs::read_to_string(outside.path().join("kept")).unwrap(),
+            "outside"
+        );
+    }
+
+    /// Fails if removing a tree reaches through a junction, stops at a read-only
+    /// file, or takes more than the one name.
+    #[test]
+    fn a_tree_goes_with_its_links_but_not_with_what_they_lead_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = root(&dir);
+        fs::write(outside.path().join("kept"), "outside").unwrap();
+        fs::create_dir_all(root.join("tree").join("deep")).unwrap();
+        fs::write(root.join("tree").join("deep").join("file"), "x").unwrap();
+        let read_only = root.join("tree").join("read-only");
+        fs::write(&read_only, "x").unwrap();
+        let mut permissions = fs::metadata(&read_only).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&read_only, permissions).unwrap();
+        junction(&root.join("tree"), "link", outside.path());
+        junction(&root, "alone", outside.path());
+        fs::write(root.join("sibling"), "x").unwrap();
+
+        let folder = held(&root);
+        for name in ["tree", "alone"] {
+            folder.remove_tree(OsStr::new(name)).unwrap();
+        }
+        assert_eq!(folder.names().unwrap(), ["sibling"]);
+        assert!(folder.remove_tree(OsStr::new("tree")).is_err());
         assert_eq!(
             fs::read_to_string(outside.path().join("kept")).unwrap(),
             "outside"

@@ -486,7 +486,7 @@ pub fn clear_halt_state(state_dir: &Path) -> std::io::Result<bool> {
     let canonical = remove_if_present(&halt_state_path(state_dir))?;
     let legacy = remove_if_present(&legacy_halt_state_path(state_dir))?;
     if canonical || legacy {
-        mv_core::atomic::fsync_dir(state_dir)?;
+        mv_core::atomic::flush_entries(state_dir)?;
     }
     Ok(canonical || legacy)
 }
@@ -515,15 +515,9 @@ pub fn format_halt_line(state: &HaltState) -> String {
 /// Project halts live beside the fleet marker, which must remain a file.
 /// Names are percent-encoded so even a configured name containing `/` or
 /// `..` remains a single filename. All mutations share the fleet halt lock.
+/// The state folder belongs to one host, so Windows can have a form of its own.
 fn project_halt_path(state_dir: &Path, project: &str) -> PathBuf {
-    let mut name = String::new();
-    for byte in project.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
-            name.push(char::from(byte));
-        } else {
-            name.push_str(&format!("%{byte:02X}"));
-        }
-    }
+    let name = crate::names::encode(project, cfg!(windows));
     state_dir.join("halt.projects").join(name)
 }
 
@@ -605,7 +599,7 @@ pub fn clear_project_halt_if_prefix(
     let path = project_halt_path(state_dir, project);
     let removed = remove_if_present(&path)?;
     if removed {
-        mv_core::atomic::fsync_dir(path.parent().expect("project halt directory"))?;
+        mv_core::atomic::flush_entries(path.parent().expect("project halt directory"))?;
     }
     Ok(removed)
 }
@@ -629,20 +623,7 @@ pub fn read_project_halt_states(
         if name.starts_with('.') {
             continue;
         }
-        let mut decoded = Vec::new();
-        let mut bytes = name.as_bytes().iter().copied();
-        while let Some(byte) = bytes.next() {
-            if byte == b'%' {
-                let hex: String = bytes.by_ref().take(2).map(char::from).collect();
-                let value = u8::from_str_radix(&hex, 16)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-                decoded.push(value);
-            } else {
-                decoded.push(byte);
-            }
-        }
-        let project = String::from_utf8(decoded)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let project = crate::names::decode(name)?;
         let state = read_project_halt_state(state_dir, &project);
         if state.halted {
             states.insert(project, state);
@@ -777,7 +758,7 @@ mod tests {
                 };
                 sender.send(result).unwrap();
             });
-            crate::worktrees::test_support::wait_for_open_descriptors(&halt_lock_path(&dir), 2);
+            crate::testing::wait_for_waiter(&halt_lock_path(&dir));
             let premature = receiver.recv_timeout(Duration::from_millis(50));
             let halted_while_locked = read_project_halt_state(&dir, "alpha").halted;
             drop(lock);
@@ -1051,7 +1032,7 @@ mod tests {
             // opened halt.lock inside `acquire` (a mutation that skipped the
             // lock never does, and this wait fails), then a short window for
             // it to poll the held flock instead of a bare sleep.
-            crate::worktrees::test_support::wait_for_open_descriptors(&halt_lock_path(&dir), 2);
+            crate::testing::wait_for_waiter(&halt_lock_path(&dir));
             let premature = rx.recv_timeout(Duration::from_millis(150));
             let halted_while_locked = read_halt_state(&dir).halted;
             drop(lock);

@@ -135,6 +135,20 @@ pub fn file_stamp(file: &std::fs::File) -> std::io::Result<FileStamp> {
     }
 }
 
+/// How many names an open file has. 0 means that it was removed meanwhile.
+pub fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        mv_win::link_count(file.as_handle()).map(u64::from)
+    }
+}
+
 /// Check an open regular private file before reading any contents. Unix callers
 /// supply the uid they checked at open time; Windows checks the token user.
 /// Windows also refuses reparse points, multiple links and volumes without ACLs.
@@ -200,6 +214,20 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Read;
+
+    /// Fails if a second name is not counted, or if a removed file keeps one.
+    #[test]
+    fn an_open_file_knows_how_many_names_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        fs::write(&one, "x").unwrap();
+        let file = fs::File::open(&one).unwrap();
+        assert_eq!(link_count(&file).unwrap(), 1);
+        fs::hard_link(&one, &two).unwrap();
+        assert_eq!(link_count(&file).unwrap(), 2);
+        fs::remove_file(&two).unwrap();
+        assert_eq!(link_count(&file).unwrap(), 1);
+    }
 
     /// Fails if a file that took the place of another, by rename, has the
     /// identity of the old one, or if two answers about one file differ.
