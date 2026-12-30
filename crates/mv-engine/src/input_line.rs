@@ -784,6 +784,16 @@ mod tests {
         out + &blank + &footer.join("\n") + "\n"
     }
 
+    /// Codex's screen without a footer, with `first`, a blank line and `a · b`
+    /// in its box. The read returned the blank line without any cells, so
+    /// without the box's background.
+    fn codex_drawn_with_a_gap(first: &str) -> String {
+        let gap = format!("{OFF}{GROUND}  {OFF}{GROUND}    {OFF}\n");
+        let screen = codex_drawn("", &[first, "", "a · b"], &[]);
+        assert_eq!(screen.matches(&gap).count(), 1, "{screen:?}");
+        screen.replace(&gap, "\n")
+    }
+
     /// The suggestion in Codex's empty box.
     fn codex_suggestion() -> String {
         format!("{OFF}{DIM}{WHITE}{GROUND}Ask Codex to do anything")
@@ -946,6 +956,13 @@ mod tests {
         }
     }
 
+    /// What is left of the draft on the background is not a footer.
+    #[test]
+    fn a_draft_below_a_gap_in_codexs_background_is_not_empty() {
+        let screen = codex_drawn_with_a_gap("");
+        assert_ne!(input_line(&screen, "codex"), InputLine::Empty, "{screen:?}");
+    }
+
     #[test]
     fn ordinary_text_below_an_old_codex_marker_stays_unknown() {
         for below in [
@@ -1098,6 +1115,12 @@ mod tests {
         // Without a background nothing tells this footer from a draft.
         let screen = codex_drawn("", &[PROMPT], &codex_footer()).replace(GROUND, "");
         assert!(!holds_only(&screen, PROMPT, "codex", true));
+    }
+
+    #[test]
+    fn a_prompt_above_a_gap_in_codexs_background_earns_no_enter() {
+        let screen = codex_drawn_with_a_gap(PROMPT);
+        assert!(!holds_only(&screen, PROMPT, "codex", true), "{screen:?}");
     }
 
     /// Answers a styled read, a plain read and a prompt, and logs each call.
