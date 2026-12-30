@@ -1860,6 +1860,31 @@ const PROTECTED_COMMANDS: &[&str] = &[
     "herdr-server",
 ];
 
+/// The shells and terminals of Windows, protected there like
+/// [`PROTECTED_COMMANDS`]. In lower case and without `.exe`.
+#[cfg(windows)]
+const PROTECTED_WINDOWS_COMMANDS: &[&str] = &[
+    "powershell",
+    "pwsh",
+    "cmd",
+    "conhost",
+    "openconsole",
+    "windowsterminal",
+];
+
+/// Whether `command` names a protected program by a Windows executable name:
+/// in any case, with or without `.exe`, and with or without its folder.
+#[cfg(windows)]
+fn protected_windows_command(command: &str) -> bool {
+    let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    // A folder may have a space in its name, and arguments may follow the name.
+    [file, command_name(command)].into_iter().any(|name| {
+        let name = name.trim().to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        PROTECTED_COMMANDS.contains(&name) || PROTECTED_WINDOWS_COMMANDS.contains(&name)
+    })
+}
+
 fn command_name(command: &str) -> &str {
     let first = command.split_whitespace().next().unwrap_or("");
     first.rsplit('/').next().unwrap_or(first)
@@ -1875,19 +1900,13 @@ pub fn own_ancestor_pids() -> Vec<u32> {
     own_ancestor_pids_with(std::process::id(), &mut host_probe)
 }
 
-/// Nothing below this crate tells a process's parent on Windows yet. An empty
-/// list would say that this process has none.
+/// This process's own ancestors, immediate parent first, from the process table
+/// of Windows. The walk ends where a parent is gone, since nobody takes over its
+/// children there. It also ends at a process that this user may not ask about,
+/// and then the answer says that it is not complete.
 #[cfg(windows)]
-pub fn own_ancestor_pids() -> std::io::Result<Vec<u32>> {
-    Err(parent_unsupported())
-}
-
-#[cfg(windows)]
-fn parent_unsupported() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "the parent of a process cannot be determined on Windows yet",
-    )
+pub fn own_ancestor_pids() -> std::io::Result<mv_core::proc::table::Ancestors> {
+    mv_core::proc::table::own_ancestors()
 }
 
 /// Same as [`own_ancestor_pids`], with an injectable `ps` probe and a
@@ -1922,6 +1941,10 @@ pub fn own_ancestor_pids_with(
 /// not carry — its `comm=` column names only the executable, so neither an
 /// orphaned leftover (parent pid 1) nor an ssh ControlMaster's own `[mux]`
 /// title is visible there. `None` when the pid is gone or `ps` fails.
+///
+/// On Windows `args` is only the name of the executable file, because the
+/// documented process table has no arguments. `ppid` is 0 there when the parent
+/// is gone: no process has that number, and nobody takes over an orphan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessParent {
     pub ppid: u32,
@@ -1934,11 +1957,30 @@ pub fn process_parent(pid: u32) -> Option<ProcessParent> {
     process_parent_with(pid, &mut host_probe)
 }
 
-/// An error on Windows, as for [`own_ancestor_pids`]: `None` would say that
-/// the process is gone.
+/// [`ProcessParent`] for `pid` from the process table of Windows. `None` when
+/// the pid is gone. An error when who started it cannot be told, for example
+/// because this user may not ask about one of the two.
 #[cfg(windows)]
-pub fn process_parent(_pid: u32) -> std::io::Result<Option<ProcessParent>> {
-    Err(parent_unsupported())
+pub fn process_parent(pid: u32) -> std::io::Result<Option<ProcessParent>> {
+    use mv_core::proc::table::{Parent, ProcessTable};
+
+    let table = ProcessTable::read()?;
+    let Some(process) = table.get(pid) else {
+        return Ok(None);
+    };
+    let ppid = match table.parent(process) {
+        Parent::Running(parent) => parent.id(),
+        Parent::Gone => 0,
+        Parent::Unknown(id) => {
+            return Err(std::io::Error::other(format!(
+                "whether process {id} is the parent of process {pid} cannot be determined"
+            )))
+        }
+    };
+    Ok(Some(ProcessParent {
+        ppid,
+        args: process.name().to_string_lossy().into_owned(),
+    }))
 }
 
 /// Same as [`process_parent`], with the same injectable `ps` probe
@@ -1960,6 +2002,10 @@ pub fn process_parent_with(
 /// is asked to end. `own_ancestor_pids` is one `ps` walk a caller makes
 /// once per pass, not once per candidate.
 pub fn protected(process: &ProcessCwd, ancestors: &[u32]) -> bool {
+    #[cfg(windows)]
+    if protected_windows_command(&process.command) {
+        return true;
+    }
     process.pid == 1
         || PROTECTED_COMMANDS.contains(&command_name(&process.command))
         || ancestors.contains(&process.pid)
@@ -2052,16 +2098,98 @@ mod leftover_report_tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_process_facts_are_unknown_and_not_empty() {
+    fn windows_working_folders_are_unknown_and_not_empty() {
         assert_eq!(process_cwds(), None);
-        for error in [
-            own_ancestor_pids().unwrap_err(),
-            process_parent(std::process::id()).unwrap_err(),
+    }
+
+    #[cfg(windows)]
+    const CHILD: &str = "MV_ENGINE_ANCESTORS_TEST_CHILD";
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "child fixture, started only by the ancestor test"]
+    fn windows_ancestors_child() {
+        use std::io::Read;
+
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let ancestors = own_ancestor_pids().unwrap();
+        println!("\n@{}", ancestors.ids[0]);
+        // Until the test closes this input, or is gone.
+        std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    }
+
+    /// Fails if a child does not find this process as its nearest ancestor, if
+    /// its parent or its name is another one, or if it still has a parent record
+    /// once it has ended. The handle of `child` keeps its number taken until
+    /// then.
+    #[cfg(windows)]
+    #[test]
+    fn windows_finds_the_parent_of_a_child_until_it_ends() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        // Longer than the coarsest step of the system's clock, so that this
+        // process and the child are not created at the same time.
+        std::thread::sleep(Duration::from_millis(50));
+        let program = std::env::current_exe().unwrap();
+        let mut child = Command::new(&program)
+            .args([
+                "--exact",
+                "dockerreport::leftover_report_tests::windows_ancestors_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let nearest = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .find_map(|line| line.unwrap().strip_prefix('@').map(str::to_owned))
+            .expect("the child ended without a word");
+        assert_eq!(nearest, std::process::id().to_string());
+        let parent = process_parent(child.id()).unwrap().unwrap();
+        assert_eq!(parent.ppid, std::process::id());
+        assert_eq!(Some(parent.args.as_ref()), program.file_name());
+
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(process_parent(child.id()).unwrap(), None);
+    }
+
+    /// Fails if a shell, a terminal or Herdr is not known by the name that
+    /// Windows gives, or if a name that only contains one is.
+    #[cfg(windows)]
+    #[test]
+    fn windows_protects_its_shells_and_terminals_by_name() {
+        let candidate = |command: &str| ProcessCwd {
+            command: command.into(),
+            ..process(55)
+        };
+        for name in [
+            "powershell",
+            "pwsh",
+            "cmd",
+            "conhost",
+            "OpenConsole",
+            "WindowsTerminal",
+            "herdr",
+            "bash",
         ] {
-            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-            assert!(error
-                .to_string()
-                .contains("cannot be determined on Windows yet"));
+            for command in [
+                name.to_owned(),
+                format!("{name}.exe"),
+                format!("{name}.EXE").to_uppercase(),
+                format!(r"C:\Program Files\some folder\{name}.exe"),
+            ] {
+                assert!(protected(&candidate(&command), &[]), "{command}");
+            }
+        }
+        for command in ["cmdkey.exe", "node.exe", "my-pwsh.exe", "cmd.exe.bak"] {
+            assert!(!protected(&candidate(command), &[]), "{command}");
         }
     }
 

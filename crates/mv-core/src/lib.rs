@@ -11,6 +11,8 @@ pub mod exit;
 pub mod folder;
 pub mod host;
 pub mod id;
+#[cfg(windows)]
+pub mod in_use;
 pub mod lock;
 pub mod private;
 pub mod proc;

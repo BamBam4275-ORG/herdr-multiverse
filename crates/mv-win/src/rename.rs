@@ -1,17 +1,19 @@
 //! A new private file and the one step that gives it its real name.
 //!
 //! Everything happens below a held [`Directory`], so replacing that folder's
-//! own name with a junction redirects nothing. There is one kind of rename and
-//! no weaker fallback: a file system without it gets `Unsupported`.
+//! own name with a junction redirects nothing. There is one kind of rename for
+//! such a file and no weaker fallback: a file system without it gets
+//! `Unsupported`. Renaming a folder is something else, see [`rename_folder`].
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileRenameInformationEx, NtSetInformationFile, FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
-    FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+    FileRenameInformation, FileRenameInformationEx, NtSetInformationFile, FILE_INFORMATION_CLASS,
+    FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
+    FILE_RENAME_REPLACE_IF_EXISTS,
 };
 use windows_sys::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
@@ -104,49 +106,20 @@ impl NameHandle {
     ///
     /// Microsoft: [FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information).
     pub fn rename(&self, folder: &Directory, name: &OsStr, replace: bool) -> io::Result<()> {
-        let units = component_units(name)?;
-        let name_bytes = size_of_val(units.as_slice());
-        // The page asks for the whole structure plus the name, although the
-        // structure already has room for the first unit.
-        let size = size_of::<FILE_RENAME_INFORMATION>() + name_bytes;
-        // As u64 so that it is aligned for the handle in the structure.
-        let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
         let mut flags = FILE_RENAME_POSIX_SEMANTICS;
         if replace {
             flags |= FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
         }
-        // SAFETY: `buffer` is zeroed, live, aligned, and large enough for the
-        // structure with the whole name after it, so every field and all of
-        // `units` land inside it. `info` points to the start of that buffer
-        // and nothing else uses it meanwhile.
-        unsafe {
-            (&raw mut (*info).Anonymous.Flags).write(flags);
-            (&raw mut (*info).RootDirectory).write(folder.as_handle().as_raw_handle());
-            (&raw mut (*info).FileNameLength).write(name_bytes as u32);
-            (&raw mut (*info).FileName)
-                .cast::<u16>()
-                .copy_from_nonoverlapping(units.as_ptr(), units.len());
-        }
-        let mut status_block = IO_STATUS_BLOCK::default();
-        // SAFETY: both handles stay open through `self` and `folder`. `buffer`
-        // is live and holds `size` bytes of the structure this information
-        // class takes. `self` is a synchronous handle, so Windows keeps
-        // neither pointer after return.
-        let status = unsafe {
-            NtSetInformationFile(
-                self.0.as_raw_handle(),
-                &raw mut status_block,
-                buffer.as_ptr().cast(),
-                size as u32,
-                FileRenameInformationEx,
-            )
-        };
-        if status >= 0 {
+        let units = component_units(name)?;
+        let Err(code) = set_name(
+            self.0.as_handle(),
+            folder,
+            &units,
+            FileRenameInformationEx,
+            flags,
+        ) else {
             return Ok(());
-        }
-        // SAFETY: this pure conversion takes any NTSTATUS value.
-        let code = unsafe { RtlNtStatusToDosError(status) };
+        };
         Err(rename_error(code, || {
             volume_facts(folder.as_handle()).map_or_else(
                 |_| "unknown".to_owned(),
@@ -172,6 +145,73 @@ impl NameHandle {
     pub fn discard(&self) -> io::Result<()> {
         remove(&self.0)
     }
+}
+
+/// Give the real folder `folder`, which is in `above`, the name `name` there.
+/// `folder` must have been opened for [`crate::DirectoryUse::Remove`]. Any
+/// existing entry of that name is `AlreadyExists` and stays.
+///
+/// This is the plain rename and not the POSIX one, because of what its page
+/// says: "A directory cannot be renamed if it or any of its subdirectories
+/// contains a file that has open handles". Windows answers "access denied"
+/// then, and also if this user may not create a folder in `above`.
+///
+/// Microsoft: [FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information).
+pub fn rename_folder(folder: &Directory, above: &Directory, name: &OsStr) -> io::Result<()> {
+    let units = component_units(name)?;
+    // No flags is `ReplaceIfExists` false, which shares their place.
+    set_name(folder.as_handle(), above, &units, FileRenameInformation, 0)
+        .map_err(|code| io::Error::from_raw_os_error(code as i32))
+}
+
+/// The one native rename, of a synchronous handle that may delete. `class` is
+/// one of the two that take a FILE_RENAME_INFORMATION. The error is a Windows
+/// error code.
+fn set_name(
+    handle: BorrowedHandle<'_>,
+    folder: &Directory,
+    units: &[u16],
+    class: FILE_INFORMATION_CLASS,
+    flags: u32,
+) -> Result<(), u32> {
+    let name_bytes = size_of_val(units);
+    // The page asks for the whole structure plus the name, although the
+    // structure already has room for the first unit.
+    let size = size_of::<FILE_RENAME_INFORMATION>() + name_bytes;
+    // As u64 so that it is aligned for the handle in the structure.
+    let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    // SAFETY: `buffer` is zeroed, live, aligned, and large enough for the
+    // structure with the whole name after it, so every field and all of
+    // `units` land inside it. `info` points to the start of that buffer
+    // and nothing else uses it meanwhile.
+    unsafe {
+        (&raw mut (*info).Anonymous.Flags).write(flags);
+        (&raw mut (*info).RootDirectory).write(folder.as_handle().as_raw_handle());
+        (&raw mut (*info).FileNameLength).write(name_bytes as u32);
+        (&raw mut (*info).FileName)
+            .cast::<u16>()
+            .copy_from_nonoverlapping(units.as_ptr(), units.len());
+    }
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: both handles stay open through `handle` and `folder`. `buffer`
+    // is live and holds `size` bytes of the structure that both information
+    // classes take. `handle` is synchronous, as every handle that this crate
+    // passes here, so Windows keeps neither pointer after return.
+    let status = unsafe {
+        NtSetInformationFile(
+            handle.as_raw_handle(),
+            &raw mut status_block,
+            buffer.as_ptr().cast(),
+            size as u32,
+            class,
+        )
+    };
+    if status >= 0 {
+        return Ok(());
+    }
+    // SAFETY: this pure conversion takes any NTSTATUS value.
+    Err(unsafe { RtlNtStatusToDosError(status) })
 }
 
 /// These codes are what Windows gives for a request that a file system or an
