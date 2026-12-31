@@ -80,6 +80,93 @@ extern "system" fn stay(event: u32) -> BOOL {
     }
 }
 
+/// A group made by [`spawn_console_group`], never the caller's group. Its
+/// process handle keeps the group leader's number from being reused even
+/// after the child exits. No constructor accepts a bare process number.
+#[derive(Debug)]
+pub struct ConsoleGroup {
+    leader: std::os::windows::io::OwnedHandle,
+    id: u32,
+}
+
+impl ConsoleGroup {
+    /// Send Ctrl+Break to this group alone. The child must still be running
+    /// and attached to our console. Ctrl+C cannot target a group on Windows.
+    pub fn send_break(&self) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // SAFETY: the owned handle stays open, and zero asks without waiting.
+        let state = unsafe { WaitForSingleObject(self.leader.as_raw_handle(), 0) };
+        if state == WAIT_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        if state != WAIT_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "console group leader has ended",
+            ));
+        }
+        // SAFETY: `spawn_console_group` made this child the leader of its own
+        // group. Its nonzero id is retained with an open process handle, so
+        // cannot be reused or select the caller's group (zero broadcasts).
+        let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.id) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Start a child in a group that can safely receive Ctrl+Break. The returned
+/// token signals only that group, even if the Child is dropped or reaped.
+///
+/// Intended for test harnesses that need a graceful console event. If this
+/// process has no console (as on some CI runners), allocate one once before
+/// spawning. Never detach from an existing console. The command's creation
+/// flags are replaced; its streams and environment are kept.
+pub fn spawn_console_group(
+    command: &mut std::process::Command,
+) -> io::Result<(std::process::Child, ConsoleGroup)> {
+    use std::os::windows::io::AsHandle;
+    use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::Console::{AllocConsole, GetConsoleCP};
+    use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+
+    static CONSOLE: OnceLock<Result<(), i32>> = OnceLock::new();
+    let console = CONSOLE.get_or_init(|| {
+        // SAFETY: neither call takes a pointer. Initialization is serialized;
+        // an existing console is kept, and no signal is sent here.
+        unsafe {
+            if GetConsoleCP() != 0 || AllocConsole() != 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error().raw_os_error().unwrap_or(1))
+            }
+        }
+    });
+    if let Err(code) = console {
+        return Err(io::Error::from_raw_os_error(*code));
+    }
+    let mut child = command.creation_flags(CREATE_NEW_PROCESS_GROUP).spawn()?;
+    let leader = match child.as_handle().try_clone_to_owned() {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    let group = ConsoleGroup {
+        leader,
+        id: child.id(),
+    };
+    debug_assert_ne!(group.id, 0);
+    Ok((child, group))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +421,20 @@ mod tests {
         drop(terminal);
         assert!(lane.wait(Some(PATIENCE)).unwrap().is_some());
         assert!(grandchild.wait(Some(PATIENCE)).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_console_group_token_refuses_after_its_child_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = fixture("created", dir.path());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let (mut child, group) = spawn_console_group(&mut command).unwrap();
+        noted(&dir.path().join("created"));
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            group.send_break().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     /// Fails if a process names another time for itself than Windows names for

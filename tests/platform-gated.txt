@@ -995,8 +995,6 @@ test && unix	crates/mv-cli/src/commands/tasks.rs	tests::reclaimable_yes_closes_t
 test && unix	crates/mv-cli/src/commands/tasks.rs	tests::reclaimable_yes_closes_the_pane_and_leaves_the_lane_process
 test && unix	crates/mv-cli/src/commands/tasks.rs	tests::unreadable_routing_history_fails_tasks_and_reconcile_naming_the_file
 test && unix	crates/mv-cli/src/commands/web.rs	tests::a_private_file_is_new_and_no_link_is_followed
-test && unix	crates/mv-cli/src/commands/web.rs	tests::the_file_goes_to_a_place_of_this_account
-test && unix	crates/mv-cli/src/commands/web.rs	tests::the_openers_arguments_never_hold_the_link
 test && unix	crates/mv-cli/src/commands/workers.rs	tests::a_malformed_agent_list_is_unreadable_not_zero_workers
 test && unix	crates/mv-cli/src/commands/workers.rs	tests::an_explicit_empty_agent_list_is_zero_workers
 test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_does_not_refuse_an_ignored_egg_info_directory
@@ -1761,14 +1759,6 @@ unix	crates/mv-cli/tests/timer_dry_run.rs	dry_run_runs_multiverse_invocation_whe
 unix	crates/mv-cli/tests/timer_dry_run.rs	dry_run_through_a_symlink_writes_the_symlink_and_a_minimal_path
 unix	crates/mv-cli/tests/timer_dry_run.rs	refresh_with_no_timer_exits_0_and_writes_nothing
 unix	crates/mv-cli/tests/unnamed_nexus.rs	labelled_pane_without_a_roster_agent_is_addressed_by_pane_id
-unix	crates/mv-cli/tests/web.rs	a_click_is_recorded_as_given_on_the_page_and_the_hub_is_told
-unix	crates/mv-cli/tests/web.rs	a_long_card_is_shortened_and_says_so
-unix	crates/mv-cli/tests/web.rs	a_page_started_by_an_agent_or_read_only_takes_no_answer
-unix	crates/mv-cli/tests/web.rs	an_unreadable_project_is_named_without_its_path
-unix	crates/mv-cli/tests/web.rs	the_next_start_writes_a_lost_hub_notice_once
-unix	crates/mv-cli/tests/web.rs	the_opener_gets_a_private_file_that_is_gone_after_use_and_after_ctrl_c
-unix	crates/mv-cli/tests/web.rs	the_page_shows_every_projects_cards_and_changes_nothing_by_itself
-unix	crates/mv-cli/tests/web.rs	without_a_config_no_page_is_started
 unix	crates/mv-state/tests/scale_history.rs	release_scale_budgets
 unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::a_cwd_inside_a_worktree_records_the_lane_id_and_role
 unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::a_cwd_outside_any_worktree_records_no_task_id
@@ -2075,6 +2065,7 @@ windows && test	crates/mv-win/src/table.rs	tests::a_wrong_creation_time_ends_not
 windows && test	crates/mv-win/src/table.rs	tests::child
 windows && test	crates/mv-win/src/table.rs	tests::the_right_creation_time_ends_the_process_once
 windows && test	crates/mv-win/src/table.rs	tests::the_table_has_the_creation_time_of_the_open_process
+windows && test	crates/mv-win/src/this_process.rs	tests::a_console_group_token_refuses_after_its_child_has_ended
 windows && test	crates/mv-win/src/this_process.rs	tests::a_process_knows_when_it_was_created
 windows && test	crates/mv-win/src/this_process.rs	tests::child
 windows && test	crates/mv-win/src/this_process.rs	tests::closing_the_console_ends_a_grandchild_that_has_none

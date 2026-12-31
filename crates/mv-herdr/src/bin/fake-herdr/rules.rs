@@ -47,6 +47,9 @@ struct Rule {
     /// The end of this file gets all that the call reads on its standard
     /// input, after the text of `append`.
     append_stdin: Option<PathBuf>,
+    /// Keep the exact arguments and a copy of the file named by the last one.
+    /// Arguments are written last, as the readiness marker for the copy.
+    capture_file: Option<CaptureFile>,
     #[serde(default)]
     sleep_ms: u64,
     /// Printed in this order, as far as they are given.
@@ -66,6 +69,13 @@ struct Append {
     text: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureFile {
+    args: PathBuf,
+    file: PathBuf,
+}
+
 impl Rule {
     fn fits(&self, args: &[String]) -> bool {
         self.args
@@ -76,6 +86,15 @@ impl Rule {
                 .if_env
                 .as_ref()
                 .is_none_or(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+    }
+
+    fn capture(&self, args: &[String]) {
+        if let Some(capture) = &self.capture_file {
+            let file = args.last().expect("the stand-in got a file argument");
+            fs::copy(file, &capture.file).expect("keep the file given to the stand-in");
+            fs::write(&capture.args, serde_json::to_vec(args).unwrap())
+                .expect("keep the arguments of the stand-in");
+        }
     }
 
     fn write_down(&self, input: &mut impl Read) {
@@ -115,6 +134,7 @@ pub(super) fn answer(rules: &Rules, args: &[String]) -> Option<ExitCode> {
         eprintln!("the stand-in has no rule for: {}", args.join(" "));
         return Some(ExitCode::from(NO_RULE));
     };
+    rule.capture(args);
     rule.write_down(&mut std::io::stdin());
     if rule.pass {
         return None;
@@ -197,6 +217,36 @@ mod tests {
         }
         let misspelled = json!({"rules": [{"if_flie": "x"}]});
         assert!(serde_json::from_value::<Rules>(misspelled).is_err());
+    }
+
+    /// A copied file survives its original, and argv is kept without joining
+    /// words or treating shell metacharacters as syntax.
+    #[test]
+    fn a_rule_keeps_exact_arguments_and_the_file_given_to_it() {
+        let dir = env::temp_dir().join(format!("mv-fake-herdr-capture-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let original = dir.join("file & percent% caret^ space.html");
+        let copy = dir.join("copy.html");
+        let noted = dir.join("args.json");
+        fs::write(&original, b"private link\n").unwrap();
+        let args = vec![
+            "url.dll,FileProtocolHandler".to_owned(),
+            original.to_str().unwrap().to_owned(),
+        ];
+        let rule: Rule = serde_json::from_value(json!({
+            "capture_file": {"args": noted, "file": copy}
+        }))
+        .unwrap();
+        rule.capture(&args);
+        fs::remove_file(original).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"private link\n");
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&fs::read(&noted).unwrap()).unwrap(),
+            args
+        );
+        fs::remove_file(copy).unwrap();
+        fs::remove_file(noted).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     /// Fails if the input is dropped, comes before the text of `append`, or

@@ -3836,10 +3836,10 @@ a small web page on your own computer. An ordinary question can be answered
 there with one click; all others are answered in the hub pane. The page can do
 nothing else. There is nothing to configure; the limits below are fixed.
 
-It runs in the foreground. It stops on Ctrl-C, or by itself after 15 minutes
-in which no open page asked for the cards. An open page asks every 10 seconds,
-so close its tab to let the program stop. It reads `config.toml` once, at the
-start.
+It runs in the foreground. It stops on Ctrl-C (also Ctrl+Break on Windows),
+or by itself after 15 minutes in which no open page asked for the cards.
+An open page asks every 10 seconds, so close its tab to let the program stop.
+It reads `config.toml` once, at the start.
 
 **Getting in.** The command opens your browser with a link that works once,
 within 2 minutes. The page trades the link's code for a session, which it keeps
@@ -3854,6 +3854,14 @@ directory under `XDG_RUNTIME_DIR` if that is set, or else under your temporary
 directory. Both are removed when the link is used or expires and when the
 program stops. If the program is killed, they stay behind, but the link in the
 file is dead by then.
+
+On Windows, `rundll32.exe url.dll,FileProtocolHandler` opens that file using
+your default browser. The executable is the first `rundll32.exe` in an absolute
+folder on `PATH`; the current folder and relative entries are skipped. The
+file path goes directly to the executable, including spaces, `&`, `%` and `^`.
+No command shell is used, no console window is opened, and Ctrl-C in this
+terminal does not end the browser. The opener's exit code cannot say whether
+the browser used the link, so the same 10-second fallback below applies.
 
 The link is printed instead with `--no-open`, over ssh, on Linux without a
 display, or when no browser opened. It is printed as well when the browser has
@@ -4007,8 +4015,10 @@ options. The page says when something was shortened or left out. `multiverse
 backlog show ID` prints the full card in a terminal, and `multiverse pickers
 --decisions` lists them all.
 
-**Platforms.** macOS and Linux. WSL is not tested. There is no native Windows
-version.
+**Platforms.** The local decisions page runs on macOS, Linux and native
+Windows. Its Windows tests use a stand-in opener; opening a default browser
+still needs a desktop check. WSL is not tested. This does not establish Windows
+support for the rest of the CLI or plugin lifecycle.
 
 ## Redaction
 

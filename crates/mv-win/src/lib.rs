@@ -62,7 +62,7 @@ pub use session::{current_logon_session, logon_session_exists};
 #[cfg(windows)]
 pub use table::{end_process, CreationTime, EndOutcome, Parent, ProcessEntry, ProcessTable};
 #[cfg(windows)]
-pub use this_process::{own_creation_time, stay_on_ctrl_c};
+pub use this_process::{own_creation_time, spawn_console_group, stay_on_ctrl_c, ConsoleGroup};
 #[cfg(windows)]
 pub use time::{LocalTime, TimeZone};
 
