@@ -235,9 +235,20 @@ struct Reply {
     complete: bool,
 }
 
+/// The `curl` on `PATH`. For the bare name Windows would look into its own
+/// folder first, and so start another one than `doctor` reports.
+fn curl_program() -> Option<PathBuf> {
+    if cfg!(windows) {
+        mv_engine::usage::curl_program(std::env::var_os("PATH").as_deref())
+    } else {
+        Some(PathBuf::from("curl"))
+    }
+}
+
 /// Run one `curl` request described by `config`, a `curl -K -` text.
 fn curl(config: &str) -> Result<Reply, PushFailure> {
-    let mut child = match Command::new("curl")
+    let program = curl_program().ok_or(PushFailure::CurlMissing)?;
+    let mut child = match Command::new(program)
         .args([
             "--silent",
             "--max-time",
