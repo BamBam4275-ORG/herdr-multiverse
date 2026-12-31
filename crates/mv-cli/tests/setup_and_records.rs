@@ -562,7 +562,7 @@ fn onboard_without_questions_writes_a_config_with_seats_and_project() {
     // its own, which the hub project's default path needs.
     let config_word = config.to_str().unwrap();
     assert_code(&sandbox.cli(&["projects", "--config", config_word]), 0);
-    let written: toml::Table = fs::read_to_string(&config).unwrap().parse().unwrap();
+    let written: toml_edit::DocumentMut = fs::read_to_string(&config).unwrap().parse().unwrap();
     let home = sandbox.root.join("home");
     for (seat, folder) in [
         ("claude-personal", ".claude-personal"),
