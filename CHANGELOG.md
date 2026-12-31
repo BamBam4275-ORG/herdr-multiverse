@@ -9,6 +9,39 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.90] - 2026-12-31
+
+Upgrade notes: nothing to do for an installed plugin; running coordinators and
+lanes need no reseed and no new dispatch. A linked checkout needs its own
+`bin/multiverse` before Herdr's actions work again: see the first entry under
+"Changed".
+
+### Added
+
+- Windows: `multiverse web` opens the local decisions page through a private
+  redirect file and stops cleanly on Ctrl+Break as well as Ctrl+C. Its page
+  tests now run on Windows with a compiled opener stand-in and isolated console
+  groups, including private-file cleanup, path handling and LF answer records.
+
+### Changed
+
+- Herdr actions, panes, and events now call `bin/multiverse plugin ...` directly.
+  For a linked checkout, run `scripts/build.sh`, copy the release executable
+  into `bin/multiverse` by rename, then relink after updating. A missing binary
+  no longer builds itself on the first action. The previous runtime scripts
+  remain for one more release; managed installs still run the bootstrap hook.
+
+### Fixed
+
+- CLI: on Windows, `new` and the quota resume of `sweep --tick` name the
+  retired role key that blocks a project, and `new` ends with exit code 3 for
+  it. Both said only that starting a Nexus is not supported on Windows yet.
+- Windows: alerts through ntfy start the `curl` that `doctor` reports, the first
+  one on `PATH`, instead of the one in the system folder of Windows, and a
+  missing one is named. Nothing changes on macOS and Linux.
+- Windows: `worktrees --prune --deep` names a quarantine copy with `\` between all
+  parts of its path.
+
 ## [0.1.89] - 2026-12-30
 
 Upgrade notes: nothing to do on macOS and Linux; running coordinators and lanes
