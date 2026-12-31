@@ -1139,9 +1139,17 @@ fn inspect_lines(
     cards: &[String],
     worktree: &Path,
 ) -> Vec<String> {
+    // Plugin events take the project from `project: `. A name that cannot be
+    // printed as it is could then mean another project, so it gets another
+    // label, and the event does nothing.
+    let label = if sanitize_field(project) == project {
+        "project"
+    } else {
+        "project (name not printable as it is)"
+    };
     vec![
         format!("task: {}", task.task_id),
-        format!("project: {project}"),
+        format!("{label}: {project}"),
         format!("role: {}", display_role(&task.role)),
         format!("status: {status} ({state})"),
         format!(
@@ -3194,6 +3202,27 @@ mod tests {
                 assert_safe_field_output(line);
             }
             assert_eq!(line.lines().count(), 1, "{line:?}");
+        }
+    }
+
+    /// Card 20261230-b-9bf441. Fails if a plugin event could read the changed
+    /// form of a name, which can be the name of another project.
+    #[test]
+    fn a_project_name_that_changes_when_printed_is_not_given_to_events() {
+        let root = temp_dir("inspect-project-name");
+        seed_started(&root, "20260101-builder-aaaaaa", "pane");
+        let task = mv_state::tasks::sweep_tasks(&root).pop().unwrap();
+        let lines = |project| inspect_lines(&task, project, "done", "recorded", &[], &root);
+        for name in ["two words", "caf\u{e9}", "sandbox"] {
+            assert_eq!(lines(name)[1], format!("project: {name}"));
+        }
+        for name in ["two\twords", "sand\u{1b}[0mbox", "sand\nbox"] {
+            let lines = lines(name);
+            assert!(
+                !lines.iter().any(|line| line.starts_with("project: ")),
+                "{lines:?}"
+            );
+            assert!(lines[1].starts_with("project (name not printable as it is): "));
         }
     }
 
