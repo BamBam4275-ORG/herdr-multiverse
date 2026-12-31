@@ -1,4 +1,5 @@
 #!/bin/sh
+# Unused by the current manifest; retained for old callers, removed next release.
 # Print the open-picker list once, then leave a prompt even if the report fails.
 # On a tty, a numbered prompt focuses the chosen pane via `pickers --focus`
 # (herdr agent focus only — never agent prompt, never keystrokes into the

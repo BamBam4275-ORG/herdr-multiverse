@@ -4,7 +4,7 @@
 //! `open-pickers.sh`, `dashboard-pane.sh`, `pickers-pane.sh` and
 //! `reconcile-event.sh` do. Exit codes, texts and exported values are the
 //! scripts' own; `scripts/tests/test_plugin_parity.py` compares the two.
-//! Nothing in the plugin manifest calls these yet.
+//! The plugin manifest calls these commands; the scripts stay for one more release.
 //!
 //! A managed action uses only the directories Herdr names. There is no
 //! fallback to another configuration, which could select another fleet.

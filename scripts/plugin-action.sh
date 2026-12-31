@@ -1,4 +1,5 @@
 #!/bin/sh
+# Unused by the current manifest; retained for old callers, removed next release.
 # Runtime entry point for every action/pane. Herdr runs these from the
 # plugin directory; derive the binary path from this script, not an env var.
 # Herdr 0.9.5 contract: https://herdr.dev/tui/docs/plugins/#commands-and-environment

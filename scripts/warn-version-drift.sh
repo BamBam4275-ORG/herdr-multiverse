@@ -1,4 +1,5 @@
 # shellcheck shell=sh
+# Unused by the current manifest; retained for old callers, removed next release.
 # Sourced by the scripts behind plugin actions, with PLUGIN_ROOT and BIN set.
 # `herdr plugin link` skips [[build]], so a linked checkout keeps running its
 # old bin/multiverse after a pull. Herdr tells a script nothing about how the

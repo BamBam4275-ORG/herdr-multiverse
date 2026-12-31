@@ -193,14 +193,19 @@ of these that applies (`crates/mv-cli/src/commands/doctor.rs`,
 
 The default path is the same on Linux and macOS. Multiverse does not read
 `$XDG_CONFIG_HOME` or `~/Library/Application Support`. When Multiverse
-runs through Herdr, the plugin wrapper sets `MULTIVERSE_CONFIG` from
+runs through Herdr, the plugin command sets `MULTIVERSE_CONFIG` from
 Herdr's config directory and ignores a standalone
 `~/.config/multiverse/config.toml`. If the file is missing there, the
-wrapper exits 3 and does nothing else.
+command exits 3 and does nothing else.
+
+Runtime actions, panes, and events call `bin/multiverse plugin ...` directly.
+For a linked checkout, [build and copy the binary before linking](install.md#local-development),
+and repeat that after source updates. A missing executable produces a launch
+failure; there is no first-action build. Managed installs still use the build hook.
 
 `multiverse onboard` prints `Config location (default location): …` when
 it is about to write that standalone path. A config written from a plain
-terminal is the one the plugin wrapper will not see; copy it to
+terminal is the one the plugin command will not see; copy it to
 `$HERDR_PLUGIN_CONFIG_DIR/config.toml` or pass `--config` / export
 `MULTIVERSE_CONFIG` if you need the same file in both places.
 
@@ -364,7 +369,7 @@ breaker evidence path.
 Who writes `$HERDR_PLUGIN_STATE_DIR/status/status.json`:
 
 - Manual `multiverse status --write` (`producer.trigger = "command"`).
-- The Herdr event hook `scripts/reconcile-event.sh` (on
+- The Herdr event hook `bin/multiverse plugin event` (on
   `pane.agent_status_changed` and `pane.exited`), after its debounced
   `tasks --reconcile` (`producer.trigger = "event"`; runs even if reconcile
   fails, preserving reconcile's exit code).
