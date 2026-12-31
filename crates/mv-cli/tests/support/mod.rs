@@ -399,8 +399,6 @@ recipient = ["sandbox"]
             recipient = sandbox.recipient.display(),
         );
         fs::write(sandbox.root.join("config/config.toml"), config).unwrap();
-        mv_config::load::load_config(&sandbox.root.join("config/config.toml"))
-            .expect("integration fixture must be valid under the real config schema");
         // Also isolate the legacy default for a future default-config caller.
         fs::create_dir_all(sandbox.root.join("home/.config/multiverse")).unwrap();
         fs::copy(
@@ -408,6 +406,8 @@ recipient = ["sandbox"]
             sandbox.root.join("home/.config/multiverse/config.toml"),
         )
         .unwrap();
+        // Schema validation runs in the child with this sandbox's state folder.
+        assert_code(&sandbox.cli(&["projects"]), 0);
         sandbox
     }
 
@@ -467,10 +467,13 @@ recipient = ["sandbox"]
     /// Like [`Sandbox::cli`], but with `PATH` replaced by an empty
     /// directory so a test can force "the notify hook (`curl`) is not on
     /// PATH" without touching the host's real `curl` (card
-    /// `20261115-b-51cb75`).
+    /// `20261115-b-51cb75`). Windows can still find its system curl; there
+    /// a stand-in returns a connection failure instead, without any network.
     pub fn cli_without_curl(&self, args: &[&str]) -> Output {
         let empty_path = self.root.join("no-curl-path");
         fs::create_dir_all(&empty_path).unwrap();
+        #[cfg(windows)]
+        stand_in(&empty_path, "curl", serde_json::json!([{ "code": 7 }]));
         self.command(env!("CARGO_BIN_EXE_multiverse"))
             .current_dir(&self.project)
             .env("PATH", &empty_path)
