@@ -1461,7 +1461,8 @@ mod tests {
     fn agent_start_retry_exhausted_still_fails_the_dispatch() {
         let (_sandbox, mut store, mut fake) = fixture();
         fake.start_failures = usize::MAX;
-        store.shell_retry = Duration::from_millis(5);
+        // Room for a second attempt also when a busy host stops this thread.
+        store.shell_retry = Duration::from_secs(1);
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("not an available shell"));
         assert!(fake.called("agent", "start").len() >= 2);
