@@ -1925,8 +1925,31 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_merges_and_prunes_and_finishes_an_interrupted_removal() {
+        /// Gives the variables their old values back, also after a failure.
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        // Holds the lock of every test that changes a variable; dropped last.
+        let _herdr = HerdrEnvGuard::unreachable();
         let dir = mv_core::test_support::private_tempdir();
         let dir = mv_core::path::canonical(dir.path()).unwrap();
+        let state = dir.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let _state = Restore(
+            ["MULTIVERSE_STATE_DIR", "HERDR_PLUGIN_STATE_DIR"].map(|name| {
+                let before = std::env::var_os(name);
+                std::env::set_var(name, &state);
+                (name, before)
+            }),
+        );
         let project = dir.join("project");
         std::fs::create_dir(&project).unwrap();
         let config = dir.join("config.toml");
@@ -3695,8 +3718,10 @@ mod tests {
                 &mut || gone,
             )
         };
+        // Only Unix marks a login shell with a dash.
+        let login = if cfg!(windows) { "zsh" } else { "-zsh" };
         assert_eq!(
-            class(9, "-zsh", 500, "-zsh", true, &[]),
+            class(9, login, 500, login, true, &[]),
             Some("shell of a gone pane")
         );
         assert_eq!(class(9, "zsh", 1, "zsh -c x", false, &[]), None);
