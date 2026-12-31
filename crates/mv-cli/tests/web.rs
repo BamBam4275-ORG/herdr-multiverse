@@ -538,8 +538,9 @@ fn a_click_is_recorded_as_given_on_the_page_and_the_hub_is_told() {
         "answered on the local page, the hub has not passed it on yet"
     );
     assert_eq!(web.interrupt().0, Some(0));
-    for root in [&sandbox.project, &hub] {
-        let bytes = fs::read(mv_core::path::join(root, ".multiverse/routing.log")).unwrap();
+    // The hub keeps its mail in a folder of its own, so each log names its file.
+    for (project, root) in [("sandbox", &sandbox.project), (HUB_PROJECT_NAME, &hub)] {
+        let bytes = fs::read(ProjectLog::open(project, root).log_path()).unwrap();
         assert!(bytes.ends_with(b"\n"));
         assert!(!bytes.contains(&b'\r'), "records keep LF line endings");
     }
