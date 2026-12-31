@@ -299,8 +299,8 @@ commands are ready for production.
 
 Configuration lives under Herdr's own plugin config directory
 (`HERDR_PLUGIN_CONFIG_DIR`), never inside the managed plugin checkout.
-The plugin wrapper requires a readable `config.toml` there before it will
-exec the binary, and it ignores `~/.config/multiverse/config.toml` and
+The plugin command requires a readable `config.toml` there before it will
+run the action, and it ignores `~/.config/multiverse/config.toml` and
 `$XDG_CONFIG_HOME`. A standalone `multiverse onboard` with no
 `--config` writes that default `~/.config/multiverse/config.toml` path
 (`Config location (default location)`); copy it into the plugin config

@@ -505,6 +505,47 @@ recipient = ["sandbox"]
         self.cli(&args)
     }
 
+    /// What `dispatch` of a scout leaves behind once its agent is done, for
+    /// tests of the commands that look at it: Windows refuses `dispatch`
+    /// itself. The agent is still in its pane, whose id is returned.
+    #[cfg(windows)]
+    pub fn seed_finished_scout(&self) -> String {
+        const AGENT: &str = "sandbox-scou-te";
+        let reply = self.herdr(&[
+            "workspace",
+            "create",
+            "--label",
+            "sandbox",
+            "--cwd",
+            self.project.to_str().unwrap(),
+        ]);
+        let reply: serde_json::Value = serde_json::from_slice(&reply.stdout).unwrap();
+        let pane = reply["result"]["root_pane"]["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        self.herdr(&["agent", "start", AGENT, "--pane", &pane, "--kind", "codex"]);
+        let now = mv_core::time::now_stamp();
+        let task = format!("{}-scout-abcdef", now[..10].replace('-', ""));
+        let state = self.project.join(".multiverse");
+        let directory = state.join("tasks").join(&task);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            state.join("routing.log"),
+            format!(
+                "{now}\tevent=dispatch\ttask={task}\tproject=sandbox\trole=scout\taccount=test-seat\tpool=codex:integration\toutcome=chain-primary\tagent={AGENT}\n\
+                 {now}\tevent=started\ttask={task}\tpane={pane}\n"
+            ),
+        )
+        .unwrap();
+        let brief = directory.join("brief.md");
+        fs::write(&brief, "# Scout task\n").unwrap();
+        // The fake writes the result and the status beside the brief.
+        let prompt = format!("Read `{}`", brief.display());
+        self.herdr(&["agent", "prompt", AGENT, &prompt]);
+        pane
+    }
+
     /// Spawns `dispatch` in the background against a `HERDR_BIN_PATH`
     /// wrapper that parks on the very first `pane layout` call — the
     /// earliest Herdr round trip dispatch makes once pane placement starts —

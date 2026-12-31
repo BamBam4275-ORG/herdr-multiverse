@@ -113,7 +113,13 @@ class PluginTests(unittest.TestCase):
             "MULTIVERSE_INVOCATION": "unrelated-command",
             "MULTIVERSE_READ_ONLY": "1",
         }
-        self.binary = self.root / "bin/multiverse"
+        # Run the literal manifest argv. This stand-in routes plugin words to
+        # the retained scripts and ordinary words to the per-test CLI fixture.
+        # Real CLI parity/manifest tests below are required in CI.
+        self.program = self.root / "bin/multiverse"
+        shutil.copy2(REPO / "scripts/tests/plugin_standin.py", self.program)
+        self.program.chmod(0o755)
+        self.binary = self.root / "bin/fixture-cli"
         self.binary.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
@@ -178,12 +184,12 @@ class PluginTests(unittest.TestCase):
         dashboard = next(
             entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-dashboard"
         )
-        self.assertEqual(dashboard["command"], ["scripts/open-dashboard.sh"])
+        self.assertEqual(dashboard["command"], ["bin/multiverse", "plugin", "open", "dashboard"])
         self.assertEqual(dashboard["title"], "Multiverse: Open board")
         pickers = next(
             entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-pickers"
         )
-        self.assertEqual(pickers["command"], ["scripts/open-pickers.sh"])
+        self.assertEqual(pickers["command"], ["bin/multiverse", "plugin", "open", "pickers"])
         self.assertEqual(pickers["title"], "Multiverse: Open pickers")
         self.assertEqual(dashboard["contexts"], ["global"])
         for entry in entries:
@@ -202,7 +208,7 @@ class PluginTests(unittest.TestCase):
                 self.assertEqual(env["MULTIVERSE_CONFIG"], str(self.config / "config.toml"))
                 self.assertEqual(env["MULTIVERSE_STATE_DIR"], str(self.state))
                 self.assertEqual(env["HERDR_BIN_PATH"], self.env["HERDR_BIN_PATH"])
-                self.assertEqual(shlex.split(env["MULTIVERSE_INVOCATION"]), [str(self.binary)])
+                self.assertEqual(shlex.split(env["MULTIVERSE_INVOCATION"]), [str(self.program)])
                 if entry["id"] in ("multiverse-start", "multiverse-import-python"):
                     self.assertNotIn("MULTIVERSE_READ_ONLY", env)
                 else:
@@ -210,7 +216,7 @@ class PluginTests(unittest.TestCase):
 
     def test_dashboard_prints_once_then_hands_over_to_clean_interactive_shell(self):
         entry = next(e for e in self.manifest["panes"] if e["id"] == "dashboard")
-        self.assertEqual(entry["command"], ["scripts/dashboard-pane.sh"])
+        self.assertEqual(entry["command"], ["bin/multiverse", "plugin", "pane", "dashboard"])
         shell = self.root / "fixture-shell"
         shell.write_text(
             "#!/usr/bin/env python3\nimport json, os, sys\n"
@@ -251,7 +257,7 @@ class PluginTests(unittest.TestCase):
 
     def test_pickers_prints_once_then_hands_over_to_clean_interactive_shell(self):
         entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
-        self.assertEqual(entry["command"], ["scripts/pickers-pane.sh"])
+        self.assertEqual(entry["command"], ["bin/multiverse", "plugin", "pane", "pickers"])
         shell = self.root / "fixture-shell"
         shell.write_text(
             "#!/usr/bin/env python3\nimport json, os, sys\n"
@@ -470,32 +476,49 @@ class PluginTests(unittest.TestCase):
         result = self.run_entry(self.manifest["actions"][0])
         self.assertEqual(result.returncode, 7, result.stderr)
 
-    def test_missing_binary_uses_last_mile_bootstrap(self):
-        self.binary.unlink()
-        result = self.run_entry(self.manifest["actions"][0])
+    def test_retained_script_still_uses_last_mile_bootstrap(self):
+        self.program.unlink()
+        result = self.run_entry({"command": ["scripts/plugin-action.sh", "doctor"]})
         self.assertEqual(result.returncode, 97, result.stderr)
         self.assertIn("unexpected bootstrap", result.stderr)
 
-    def test_manifest_commands_are_executable_in_the_checkout(self):
-        # Herdr execs these paths directly, with no `sh` prefix (plugin-action.sh's
-        # own header: "Herdr runs these from the plugin directory"). A script that
-        # loses its +x bit — a hand-edit without re-chmod, an editor or transfer
-        # that resets permissions, a `git update-index --chmod=-x` typo — would
-        # fail every fresh `herdr plugin install`/action invoke with "Permission
-        # denied", not just in this checkout: the git-tracked mode is what a new
-        # clone gets.
-        commands = {self.manifest["build"][0]["command"][0]}
-        commands.update(
-            entry["command"][0]
-            for entry in self.manifest["actions"]
-            + self.manifest["panes"]
-            + self.manifest.get("events", [])
-        )
-        for relative in sorted(commands):
-            path = REPO / relative
-            with self.subTest(command=relative):
-                self.assertTrue(path.is_file(), f"{relative} is missing")
-                self.assertTrue(os.access(path, os.X_OK), f"{relative} is not executable")
+    def test_retained_openers_and_events_still_run_without_a_program(self):
+        self._install_dashboard_herdr([])
+        self.program.unlink()
+        self.binary.unlink()
+        (self.config / "config.toml").unlink()
+        for name in ("open-dashboard.sh", "open-pickers.sh", "reconcile-event.sh"):
+            with self.subTest(script=name):
+                result = self.run_entry({"command": ["scripts/" + name]})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("unexpected bootstrap", result.stderr)
+
+    def test_manifest_commands_are_executable_in_the_installed_plugin(self):
+        # bin/multiverse is generated by the build hook, not tracked in git.
+        # Every other executable must ship in the source checkout, with +x.
+        for kind in ("build", "actions", "panes", "events"):
+            for entry in self.manifest[kind]:
+                command = entry["command"]
+                with self.subTest(kind=kind, command=command):
+                    relative = Path(command[0])
+                    self.assertFalse(relative.is_absolute())
+                    self.assertNotIn("..", relative.parts)
+                    if command[0] == "bin/multiverse":
+                        path = self.program
+                        self.assertEqual(command[1], "plugin")
+                    else:
+                        self.assertEqual(kind, "build")
+                        path = REPO / relative
+                    self.assertTrue(path.is_file(), f"{relative} is missing")
+                    self.assertTrue(os.access(path, os.X_OK), f"{relative} is not executable")
+
+    def test_missing_program_cannot_bootstrap_any_manifest_entrypoint(self):
+        self.program.unlink()
+        for kind in ("actions", "panes", "events"):
+            for entry in self.manifest[kind]:
+                with self.subTest(kind=kind, command=entry["command"]):
+                    with self.assertRaises(FileNotFoundError):
+                        self.run_entry(entry)
 
     def test_start_description_matches_one_shot_board_tab(self):
         # Hub `start` defaults to an unfocused `board` tab and pane running
@@ -525,8 +548,8 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(
             self.manifest.get("events"),
             [
-                {"on": "pane.agent_status_changed", "command": ["scripts/reconcile-event.sh"]},
-                {"on": "pane.exited", "command": ["scripts/reconcile-event.sh"]},
+                {"on": "pane.agent_status_changed", "command": ["bin/multiverse", "plugin", "event"]},
+                {"on": "pane.exited", "command": ["bin/multiverse", "plugin", "event"]},
             ],
         )
         for action in self.manifest["actions"]:
@@ -1677,6 +1700,73 @@ class PluginTests(unittest.TestCase):
                 )
                 self.assertFalse(bin_log.exists())
                 self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_install_rehearsal_runs_previous_and_current_manifest_commands(self):
+        self._install_dashboard_herdr([])
+        repo = Path(self.temp.name) / "rehearsal-source"
+        scripts = repo / "scripts"
+        (scripts / "tests").mkdir(parents=True)
+        for path in (self.root / "scripts").glob("*.sh"):
+            shutil.copy2(path, scripts)
+        shutil.copy2(REPO / "scripts/tests/plugin_standin.py", scripts / "tests")
+        self._write_script(
+            scripts / "bootstrap-plugin.sh",
+            'mkdir -p bin\n'
+            'cp scripts/tests/plugin_standin.py bin/multiverse\n'
+            'cp scripts/tests/rehearsal-cli.py bin/fixture-cli\n'
+            'chmod +x bin/multiverse bin/fixture-cli\n',
+        )
+        fixture = scripts / "tests/rehearsal-cli.py"
+        fixture.write_text(
+            "#!/usr/bin/env python3\nimport pathlib, sys, tomllib\n"
+            "root = pathlib.Path(__file__).resolve().parent.parent\n"
+            "if sys.argv[1:] == ['--version']:\n"
+            "    print('multiverse ' + tomllib.loads((root / 'herdr-plugin.toml').read_text())['version'])\n"
+            "elif sys.argv[1:2] == ['projects']: print('rehearsal')\n"
+            "elif sys.argv[1:2] in (['doctor'], ['start'], ['import-python']): sys.exit(1)\n"
+        )
+        fixture.chmod(0o755)
+        current = (REPO / "herdr-plugin.toml").read_text()
+        previous = current
+        routes = {
+            '["bin/multiverse", "plugin", "action"': '["scripts/plugin-action.sh"',
+            '["bin/multiverse", "plugin", "inspect-task"]': '["scripts/inspect-task.sh"]',
+            '["bin/multiverse", "plugin", "reclaim-preview"]': '["scripts/reclaim-preview.sh"]',
+            '["bin/multiverse", "plugin", "event"]': '["scripts/reconcile-event.sh"]',
+        }
+        for pane in ("dashboard", "pickers"):
+            routes[f'["bin/multiverse", "plugin", "open", "{pane}"]'] = f'["scripts/open-{pane}.sh"]'
+            routes[f'["bin/multiverse", "plugin", "pane", "{pane}"]'] = f'["scripts/{pane}-pane.sh"]'
+        for new, old in routes.items():
+            previous = previous.replace(new, old)
+        manifest = repo / "herdr-plugin.toml"
+        manifest.write_text(previous)
+        env, _ = self._rehearsal_env()
+        def git(*words):
+            subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=fixture",
+                 "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", *words],
+                env=env, text=True, capture_output=True, check=True, timeout=30,
+            )
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "previous fixture")
+        git("tag", "v0.1.89")
+        manifest.write_text(current)
+        git("add", "herdr-plugin.toml")
+        git("commit", "-qm", "current fixture")
+        result = subprocess.run(
+            [str(REPO / "scripts/rehearsal/simulate-plugin-install.sh"),
+             str(repo), env["HERDR_BIN_PATH"]],
+            cwd=self.root, env=env, text=True, capture_output=True,
+            check=False, stdin=subprocess.DEVNULL, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("install: v0.1.89", result.stdout)
+        self.assertIn("update: HEAD", result.stdout)
+        self.assertIn("['scripts/plugin-action.sh', 'doctor']", result.stdout)
+        self.assertIn("['bin/multiverse', 'plugin', 'action', 'doctor']", result.stdout)
+        self.assertIn("previous events still run", result.stdout)
 
     def test_rehearsal_fake_herdr_must_resolve_inside_checkout_under_test_guard(self):
         outside_dir = tempfile.TemporaryDirectory(prefix="mv-outside-herdr-")

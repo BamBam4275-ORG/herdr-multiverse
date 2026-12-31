@@ -1,4 +1,5 @@
 #!/bin/sh
+# Unused by the current manifest; retained for old callers, removed next release.
 # Explicitly enumerate the fleet: tasks' reclaim preview otherwise scopes to
 # cwd or refuses an implicit fleet-wide operation. All calls remain readers.
 set -eu

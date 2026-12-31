@@ -71,7 +71,8 @@ WMI, are outside the ordinary child/job relationship.
 under this checkout's ignored `target/fake-herdr/`. Each copy reads an
 adjacent `.runner.json` response file. The mv-cli tests use the same program
 in place of shell scripts: a file with a `rules` key answers each call by its
-arguments (`crates/mv-herdr/src/bin/fake-herdr/rules.rs`).
+arguments (`crates/mv-herdr/src/bin/fake-herdr/rules.rs`), and can keep what
+the call read on its standard input.
 `crates/mv-cli/tests/activity_worktrees_accounts.rs` also runs mail and
 worktree maintenance commands with this sandbox. Its ntfy address is a local
 port that nothing listens on, so no test can send a real alert.

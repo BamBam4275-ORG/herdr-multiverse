@@ -10,16 +10,14 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Output;
 
 use mv_core::test_support::private_tempdir;
-#[cfg(unix)]
-use support::stderr;
-use support::{assert_code, stdout, Sandbox};
+use support::{assert_code, stderr, stdout, Sandbox};
 use tempfile::TempDir;
 
 const RETIRED: &str = "\"fixer\" is a retired role key";
+const NOT_ON_WINDOWS: &str = "is not supported on Windows yet";
 
 /// Two git projects beside the sandbox's own: `alpha`, whose roster still
 /// says `fixer`, and `bravo`, whose roster is current.
@@ -90,7 +88,6 @@ impl Fixture {
         self.projects.path().join(name)
     }
 
-    #[cfg(unix)]
     fn dispatch(&self, name: &str, mode: &str) -> Output {
         self.sandbox.cli(&[
             "dispatch",
@@ -113,7 +110,6 @@ fn write_roster(project: &Path, role: &str) {
     .unwrap();
 }
 
-#[cfg(unix)]
 fn workspace_is_open(sandbox: &Sandbox, label: &str) -> bool {
     let workspaces = stdout(&sandbox.herdr(&["workspace", "list"]));
     let workspaces: serde_json::Value = serde_json::from_str(&workspaces).unwrap();
@@ -156,12 +152,16 @@ fn check_reports_the_blocked_project_and_passes_once_it_is_migrated() {
     );
 }
 
-// Unix only: starts an agent, which is not supported on Windows yet.
-#[cfg(unix)]
 #[test]
 fn dispatch_refuses_the_blocked_project_and_starts_the_other() {
     let fixture = Fixture::new();
-    for mode in ["--dry-run", "--yes"] {
+    // Windows refuses every start before it reads a roster; a preview does not.
+    let modes: &[&str] = if cfg!(windows) {
+        &["--dry-run"]
+    } else {
+        &["--dry-run", "--yes"]
+    };
+    for mode in modes {
         let output = fixture.dispatch("alpha", mode);
         assert_code(&output, 3);
         let text = stderr(&output);
@@ -173,6 +173,15 @@ fn dispatch_refuses_the_blocked_project_and_starts_the_other() {
     assert!(!alpha.join("tasks").exists());
     assert!(!alpha.join("routing.log").exists());
 
+    if cfg!(windows) {
+        assert_code(&fixture.dispatch("bravo", "--dry-run"), 0);
+        let output = fixture.dispatch("bravo", "--yes");
+        assert_code(&output, 1);
+        let text = stderr(&output);
+        assert!(text.contains(NOT_ON_WINDOWS), "{text}");
+        assert!(!text.contains("is blocked"), "{text}");
+        return;
+    }
     let output = fixture.dispatch("bravo", "--yes");
     assert_code(&output, 0);
     assert!(
@@ -182,8 +191,6 @@ fn dispatch_refuses_the_blocked_project_and_starts_the_other() {
     );
 }
 
-// Unix only: starts an agent, which is not supported on Windows yet.
-#[cfg(unix)]
 #[test]
 fn council_refuses_the_blocked_project() {
     let fixture = Fixture::new();
@@ -192,7 +199,8 @@ fn council_refuses_the_blocked_project() {
         "council",
         alpha.to_str().unwrap(),
         "Review the fixture",
-        "--yes",
+        // Windows refuses to seat a council before it reads a roster.
+        if cfg!(windows) { "--dry-run" } else { "--yes" },
     ]);
     assert_code(&output, 3);
     assert!(stderr(&output).contains(RETIRED), "{}", stderr(&output));
@@ -281,8 +289,6 @@ fn up_warns_skips_blocked_and_starts_the_healthy_one() {
 
 /// Revert check: without `start_one_by_path`'s refusal, `new alpha` opens
 /// alpha's workspace and exits 0.
-// Unix only: starts an agent, which is not supported on Windows yet.
-#[cfg(unix)]
 #[test]
 fn new_refuses_the_blocked_project_before_any_herdr_call() {
     let fixture = Fixture::new();
@@ -311,6 +317,14 @@ fn new_refuses_the_blocked_project_before_any_herdr_call() {
 
     let output = new("bravo");
     assert_code(&output, 0);
+    if cfg!(windows) {
+        let text = stdout(&output);
+        assert!(text.contains("did not start: "), "{text}");
+        assert!(text.contains(NOT_ON_WINDOWS), "{text}");
+        assert!(!text.contains("is blocked"), "{text}");
+        assert!(!workspace_is_open(&fixture.sandbox, "bravo"), "{text}");
+        return;
+    }
     assert!(calls.exists(), "the call log must record a real start");
     assert!(
         workspace_is_open(&fixture.sandbox, "bravo"),
@@ -321,8 +335,6 @@ fn new_refuses_the_blocked_project_before_any_herdr_call() {
 
 /// Revert check: without `start_on_seat`'s refusal, the first tick opens
 /// alpha's workspace and records `resumed_on` in its park.
-// Unix only: starts an agent, which is not supported on Windows yet.
-#[cfg(unix)]
 #[test]
 fn quota_resume_keeps_the_blocked_project_parked_until_it_is_migrated() {
     const PARK: &str = "pool=codex:nexus\nseat=nexus-seat\nresets_at=2026-01-02T00:00:00Z\nparked_at=2026-01-01T00:00:00Z\n";
@@ -363,6 +375,26 @@ fn quota_resume_keeps_the_blocked_project_parked_until_it_is_migrated() {
     assert_code(&output, 0);
     let text = stdout(&output);
     assert_alpha_parked(&text);
+    if cfg!(windows) {
+        // Nobody can start there, but the reason given is each project's own.
+        let refused = |text: &str, name: &str| {
+            let line = format!(
+                "{name}: quota resume on nexus-seat failed: starting a Nexus {NOT_ON_WINDOWS}"
+            );
+            assert!(text.contains(&line), "{line:?} not in {text}");
+            assert!(!workspace_is_open(&fixture.sandbox, name), "{text}");
+            assert_eq!(read(name, "passdown.state"), "quota-wrapped", "{text}");
+            assert_eq!(read(name, "quota-park.state"), PARK, "{text}");
+        };
+        refused(&text, "bravo");
+        write_roster(&fixture.project("alpha"), "builder");
+        let output = fixture.sandbox.cli(&["sweep", "--tick"]);
+        assert_code(&output, 0);
+        let text = stdout(&output);
+        assert!(!text.contains("is blocked"), "{text}");
+        refused(&text, "alpha");
+        return;
+    }
     assert!(
         text.contains("bravo: quota resumed on nexus-seat"),
         "{text}"

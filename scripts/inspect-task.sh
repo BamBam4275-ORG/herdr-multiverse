@@ -1,4 +1,5 @@
 #!/bin/sh
+# Unused by the current manifest; retained for old callers, removed next release.
 # Pane-context report. Herdr stores stdout/stderr in its plugin command log:
 # https://herdr.dev/tui/docs/plugins/#commands-and-environment
 set -eu

@@ -12,12 +12,26 @@ running `test_release.py` directly (below) sets up. Everything else
 `RealReleaseTests` inherits from `BootstrapTests` runs against the same
 fake-release fixture, so it is covered by the fast, required check too.
 
+The boundary fixtures execute the literal manifest argv through
+`plugin_standin.py`, installed as their temporary `bin/multiverse`. It routes
+plugin words to the retained scripts and ordinary CLI words to each test's
+`fixture-cli`. These checks cover wiring and retained script behavior; they
+do not claim to execute Rust. The real-binary suite below provides that proof.
+Missing `bin/multiverse` now fails before launch for every runtime entrypoint;
+the old script's bootstrap test stays until the scripts are removed.
+The install rehearsal test uses a local git fixture with previous/current
+manifests and a fake build hook, then checks install, update, retained files,
+and old event calls without network or compilation.
+
 `test_plugin_parity.py` (also loaded by `scripts/test_plugin.py`) runs
 `plugin-action.sh`, `inspect-task.sh`, `reclaim-preview.sh`,
 `open-dashboard.sh`, `open-pickers.sh`, `dashboard-pane.sh`,
 `pickers-pane.sh` and `reconcile-event.sh` and the matching `multiverse plugin` commands of the built
 binary, each in a fresh copy of the same folder on a fake Herdr, and requires
-equal exit codes, output, Herdr calls and files. For an event the lock file of
+equal exit codes, output, Herdr calls and files. It also runs every literal
+runtime manifest command from the installed fixture, requiring an installed
+executable and a recognized plugin verb, pane, action word, and flags (usage
+exit 2 fails). For an event the lock file of
 the command and the modes of the stamps may differ. The pane cases type at a
 pseudo-terminal and compare the environment of the shell that is left. It
 finds the binary as the other real-CLI tests do, and without one it fails in

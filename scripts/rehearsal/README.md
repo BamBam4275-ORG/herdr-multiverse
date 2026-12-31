@@ -25,8 +25,13 @@ project, a real `config.toml`, or real Herdr — every script here except
 - `verify_config_migration.sh` — rehearses `multiverse config migrate`
   against private copies of a real `config.toml`.
 - `simulate-plugin-install.sh` — rehearses `herdr plugin install`/
-  `action invoke` against a freshly cloned temp plugin root and a
-  caller-supplied fake Herdr binary.
+  `action invoke` for a previous release (default `v0.1.89`, overridden by
+  `MV_REHEARSAL_PREVIOUS_REF`) and then `HEAD`. It archives each ref into a
+  separate temp root, runs its manifest build and every runtime command,
+  preserves the old root, and runs its event hooks after the update. Uses a
+  caller-supplied fake Herdr binary and isolated shared config/state/HOME.
+  Requires Python 3.11+. A local `MULTIVERSE_RELEASE_BASE_URL` mirror avoids
+  release downloads. This simulates file retention, not Herdr registration.
 - `seed-check/` — a standalone Rust crate; see its own README.
 
 When the test guard `MV_TEST_FORBID_REAL_HERDR` is set (any value but empty

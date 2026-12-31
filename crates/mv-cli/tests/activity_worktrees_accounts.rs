@@ -2154,7 +2154,11 @@ fn worktrees_prune_is_a_plan_until_yes() {
     let state = sandbox.root.join("runtime");
     fs::create_dir_all(&state).unwrap();
     let state = state.canonicalize().unwrap();
-    let guard = mv_engine::runner::lane_guard_task_dir(&state, &project, LANE_A).unwrap();
+    // On Windows a launch names the guard after the project's path without
+    // `\\?\` in front, and the trust record after the path with it.
+    let folder =
+        |project: &Path| mv_engine::runner::lane_guard_task_dir(&state, project, LANE_A).unwrap();
+    let guard = folder(&mv_core::path::plain(&project));
     fs::create_dir_all(guard.join("guard-bin")).unwrap();
     fs::write(guard.join("guard-bin").join("wrapper"), "guard").unwrap();
     let vendor = mv_core::test_support::private_tempdir();
@@ -2167,9 +2171,11 @@ fn worktrees_prune_is_a_plan_until_yes() {
     );
     // Windows replaces only a store that is private.
     mv_core::atomic::create_owner_read_write_only(&store, entry.as_bytes()).unwrap();
-    let trust = state
-        .join("lane-trust")
-        .join(guard.strip_prefix(state.join("lane-guard")).unwrap());
+    let trust = state.join("lane-trust").join(
+        folder(&project)
+            .strip_prefix(state.join("lane-guard"))
+            .unwrap(),
+    );
     fs::create_dir_all(&trust).unwrap();
     let name = mv_core::crc32::crc32_hex(store.to_str().unwrap().as_bytes());
     let record = serde_json::json!({

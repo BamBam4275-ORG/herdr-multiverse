@@ -216,9 +216,9 @@ Create `config.toml` there using the repository's
 [`config.example.toml`](../config.example.toml), fill its placeholders,
 and configure accounts, roles, and projects. Keep secrets private (directory
 mode `0700`, file mode `0600`). See [configuration](configuration.md).
-The wrapper requires a readable config file and absolute plugin config/state
-paths; otherwise it exits 3 before bootstrap or CLI execution. It never
-silently selects an existing standalone global fleet config. `import-python`
+The managed report/start commands require a readable config file and absolute
+plugin config/state paths; otherwise they exit 3 before running the action.
+They never silently select an existing standalone global fleet config. `import-python`
 is the one exception to the readable-config-file requirement: creating that
 file there is its job (see [Migrating from Python](migrating-from-python.md)).
 
@@ -267,14 +267,15 @@ Without a table, a project with an `origin` remote is mirrored against
 Every managed action and dashboard invocation sets `MULTIVERSE_CONFIG` and
 `MULTIVERSE_STATE_DIR` from the two Herdr directories, replacing inherited
 standalone overrides. To test alternate paths, invoke `bin/multiverse`
-directly with explicit overrides. The wrapper preserves `HERDR_BIN_PATH`
+directly with explicit overrides. The plugin command preserves `HERDR_BIN_PATH`
 and Herdr's session/socket environment. It generates a shell-quoted absolute
 `MULTIVERSE_INVOCATION` for seeds used later from project directories.
 
 The [Herdr 0.9.5 plugin contract](https://github.com/herdrdev/herdr/blob/master/docs/versions/0.9.5/website/src/content/docs/plugins.mdx#commands-and-environment)
 specifies plugin-directory cwd and config/state variables. Although that
 version also documents `HERDR_PLUGIN_ROOT`, Multiverse uses relative manifest
-commands and derives paths from the wrapper. Build hooks receive no runtime
+commands and derives the checkout from its invocation and executable, retaining
+linked path spellings for the stored invocation. Build hooks receive no runtime
 plugin context. The manifest's `0.9.0` minimum remains a compatibility floor;
 this lane verifies the documented 0.9.5 contract, not every earlier release.
 
@@ -351,9 +352,9 @@ snapshot at invocation time. Read stdout/stderr for either action with
 
 The report actions (`doctor`, `check`, `accounts`, `tasks`, `board`,
 `workers`, `inspect-task`, `reclaim-preview`, `pickers`) and dashboard
-set `MULTIVERSE_READ_ONLY=1`. Once built, reports
-should not persist fleet/project changes. A linked checkout's first action
-can still bootstrap a missing binary; Herdr also records command logs.
+set `MULTIVERSE_READ_ONLY=1`. Reports should not persist fleet/project changes.
+Herdr also records command logs. Every runtime manifest entrypoint now calls
+`bin/multiverse plugin ...`; a missing binary cannot bootstrap itself.
 `start` deliberately clears the read-only marker: it opens project
 workspaces, starts interactive Nexus sessions, and writes project seeds.
 Subsequent dispatches can spend vendor quota and write assigned worktrees.
@@ -384,16 +385,17 @@ refuses to overwrite anything already at the destination unless run with
 
 `herdr-plugin.toml` registers two `[[events]]` hooks —
 `pane.agent_status_changed` and `pane.exited` — both running
-`scripts/reconcile-event.sh`. Herdr 0.9.5 has no interval event, so these
+`bin/multiverse plugin event`. Herdr 0.9.5 has no interval event, so these
 hooks only wake `multiverse tasks --reconcile` sooner for the pane's project
 and refresh the fleet status snapshot; they never infer completion from
 Herdr's agent status label.
 
 When either event fires, the hook:
 
-- exits quietly (0) if `config.toml` or `bin/multiverse` is absent (never
-  falling back to a global config or triggering a background build), or on
-  `pane.agent_status_changed` transitions to `working`;
+- requires absolute plugin config/state directories (exit 3 otherwise), then
+  exits quietly (0) if `config.toml` is absent, or on
+  `pane.agent_status_changed` transitions to `working`. If `bin/multiverse`
+  itself is absent, Herdr cannot launch the hook; no background build runs;
 - reads the pane ID (or agent name) from `HERDR_PLUGIN_EVENT_JSON` (falling
   back to `HERDR_PANE_ID`, then `HERDR_PLUGIN_CONTEXT_JSON`) and runs
   `tasks --read-only --for-pane` to map the pane to its configured project
@@ -428,18 +430,49 @@ mv -f bin/.multiverse.new bin/multiverse
 herdr plugin link /absolute/path/to/herdr-multiverse
 ```
 
-Linking skips build hooks. The wrapper can bootstrap a missing executable,
-but build and copy it explicitly for development so you use your local
-changes. The rename keeps a running `bin/multiverse` intact; never `cp`
-over it. Repeat those build/copy commands after source changes; plain
-`cargo build --release` updates `target/release/`, not `bin/`.
+Linking skips build hooks. Build and copy the executable before linking;
+a linked checkout no longer builds itself on its first action, event, or pane.
+The same commands above repair a missing `bin/multiverse`. The rename keeps a
+running `bin/multiverse` intact; never `cp` over it. Repeat those build/copy
+commands after source changes; plain `cargo build --release` updates `target/release/`, not `bin/`.
 
-Each plugin action compares `bin/multiverse --version` with the version in
+Each plugin action compares its compiled version with the version in
 `herdr-plugin.toml`. If they differ, as after a pull without a rebuild, it
 prints one warning on stderr, which `herdr plugin log list --plugin
-multiverse` shows, and then runs as usual. The check starts one extra process
+multiverse` shows, and then runs as usual. The check needs no extra process
 and never changes the action's exit status. Event hooks and the dashboard
 and pickers panes do not check.
+
+For a missing executable, expect a launch failure before any Multiverse
+configuration check or version warning. [Herdr's plugin documentation](https://herdr.dev/tui/docs/plugins/#build-commands)
+says local links skip builds. Its [CLI reference](https://herdr.dev/tui/docs/cli-reference/#plugins)
+describes asynchronous action records and `herdr plugin log list --plugin
+multiverse`. Inspect those logs first for actions/events. The docs do not
+specify the exact missing-file message, whether a failed spawn always makes a
+log record, or whether a failed pane stays visible. Those UI details are
+unverified; a missing binary cannot leave the usual shell prompt.
+
+### Updating and rolling back
+
+v0.1.89 introduced the plugin commands. This manifest switches to them and
+keeps the nine old runtime scripts for one more release. They are removed in
+the following release; `bootstrap-plugin.sh` and `build.sh` stay.
+
+Herdr [keeps the previous managed installation for running commands and panes](https://herdr.dev/tui/docs/plugins/#install-and-link).
+An old pane/event keeps its old files; new calls use the new manifest and
+binary. A pane that already left a shell keeps that shell's original
+environment. Config and state are shared. Old and new event handlers use the
+same stamp path but different locks, so a simultaneous wake may reconcile
+twice; the project log lock still records an outcome only once.
+
+For a linked checkout, rebuild and copy `bin/multiverse`, then relink after
+pulling this change. An older binary without `plugin` exits 2 before the
+version warning. An older loaded manifest can still call the retained scripts.
+Before pulling the later release that removes them, relink to this manifest.
+For rollback, reinstall a previous tag with `herdr plugin install
+BamBam4275-ORG/herdr-multiverse --ref v0.1.89 --yes` (or `v0.1.88`), so the
+manifest, scripts, and binary return together. For a linked checkout, check out
+the old tag, rebuild/copy the executable, and relink. No state migration runs.
 
 After manifest changes, relink, then compare `plugin list --json` and
 `plugin action list` with the checkout manifest. `plugin update` does not
@@ -986,7 +1019,7 @@ the invoking `multiverse` binary without canonicalizing it (so on macOS,
 installing through a `PATH` symlink follows that symlink when you relink to a
 new release; on Linux the kernel resolves `current_exe`, so install through
 `MULTIVERSE_INVOCATION` or rerun `install` after upgrading). Both units carry
-the fleet environment the plugin wrapper sets for managed actions: absolute
+the fleet environment the plugin command sets for managed actions: absolute
 `MULTIVERSE_CONFIG` and `MULTIVERSE_STATE_DIR`, resolved the same way every
 command resolves them. Export the plugin's state directory first, as above.
 Otherwise the state directory falls back to the config file's directory, and
@@ -1138,7 +1171,7 @@ behavior.
   as failed, install Herdr and put `herdr` on `PATH`, or set
   `HERDR_BIN_PATH` to its absolute executable path. Retry
   `herdr plugin action invoke multiverse-doctor --plugin multiverse` with
-  that environment; the wrapper preserves `HERDR_BIN_PATH`.
+  that environment; the plugin command preserves `HERDR_BIN_PATH`.
 - **Multiverse plugin config-dir:** if this Doctor check fails, register
   the plugin with `herdr plugin install` or `herdr plugin link`, then
   re-run Doctor. A successful version check means Herdr itself is reachable.

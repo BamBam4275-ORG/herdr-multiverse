@@ -2,6 +2,7 @@
 #[allow(dead_code)]
 mod support;
 
+use mv_core::path::join;
 use serde_json::{json, Value};
 use std::fs;
 use support::{assert_code, stdout, Sandbox};
@@ -293,7 +294,7 @@ fn unsafe_cwds_and_foreign_workspaces_are_never_adopted() {
         "missing-cwd",
     ] {
         let (sandbox, _) = fixture();
-        let worker = sandbox.project.join(".multiverse/worktrees/lane");
+        let worker = join(&sandbox.project, ".multiverse/worktrees/lane");
         fs::create_dir_all(&worker).unwrap();
         edit(&sandbox, |state| match case {
             "worker" => {
@@ -363,7 +364,7 @@ fn ambiguous_unnamed_panes_are_skipped() {
 #[test]
 fn hub_home_recovers_the_same_way() {
     let (sandbox, _) = fixture();
-    let hub = sandbox.root.join("runtime/home");
+    let hub = join(&sandbox.root, "runtime/home");
     fs::create_dir_all(&hub).unwrap();
     let config = sandbox.root.join("config/config.toml");
     let text = fs::read_to_string(&config)
@@ -391,7 +392,7 @@ fn hub_home_recovers_the_same_way() {
 fn activity_nudge_and_grant_recover_the_unnamed_nexus() {
     for grant in [false, true] {
         let (sandbox, _) = fixture();
-        let hub = sandbox.root.join("runtime/home");
+        let hub = join(&sandbox.root, "runtime/home");
         fs::create_dir_all(&hub).unwrap();
         let config = sandbox.root.join("config/config.toml");
         let text = fs::read_to_string(&config).unwrap().replace(

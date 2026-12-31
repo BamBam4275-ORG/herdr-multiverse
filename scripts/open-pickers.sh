@@ -1,4 +1,5 @@
 #!/bin/sh
+# Unused by the current manifest; retained for old callers, removed next release.
 # Open or focus the one-shot Multiverse pickers pane (herdr-plugin.toml
 # [[panes]] id = "pickers", title = "Multiverse Pickers").
 #

@@ -68,7 +68,8 @@ reach Herdr, export `HERDR_BIN_PATH` to an isolated fake executable and use
 temporary config, state, HOME, and project directories. Do not fall back to
 a real Herdr binary/socket. Keep config in `HERDR_PLUGIN_CONFIG_DIR`, fleet
 runtime state in `HERDR_PLUGIN_STATE_DIR`, and project history in each
-project's `.multiverse/`. Use script-derived paths for plugin executables.
+project's `.multiverse/`. Runtime paths of the plugin come
+from its own executable and checkout, those of bootstrap and build from the script.
 Document changes to actions, write surfaces, or lifecycle behavior and test
 them with `scripts/test_plugin.py`. Shell scripts must remain POSIX sh.
 A script deletes only a path it made itself: a `mktemp` result, with the trap

@@ -439,6 +439,25 @@ class PluginParityTests(unittest.TestCase):
     # Each test below says what makes it fail, beside any difference between
     # the two sides.
 
+    def test_manifest_commands_are_installed_and_known_to_the_program(self):
+        """A missing installed path raises OSError; an unknown plugin verb,
+        pane, action word or flag exits 2. Run the literal argv, with no help
+        flag that could bypass validation of the other words."""
+        def prepare(world):
+            world.env["SHELL"] = "/bin/true"
+            world.reply({
+                "pane list": [{"stdout": '{"result":{"panes":[]}}\n'}],
+                "plugin pane open --plugin multiverse --entrypoint dashboard": [{}],
+                "plugin pane open --plugin multiverse --entrypoint pickers": [{}],
+            })
+
+        for kind in ("actions", "panes", "events"):
+            for entry in MANIFEST[kind]:
+                with self.subTest(kind=kind, command=entry["command"]):
+                    self.assertEqual(entry["command"][:2], ["bin/multiverse", "plugin"])
+                    outcome = self.run_side(entry["command"], prepare, None)
+                    self.assertIn(outcome.code, (0, 1, 3), outcome.stderr)
+
     def test_every_action_of_the_manifest(self):
         """Fails if a manifest action has no equal, if one writes more than
         the pane times `workers` keeps, or if one reaches Herdr with an
@@ -453,9 +472,9 @@ class PluginParityTests(unittest.TestCase):
             "multiverse-workers": 0,
         }
         actions = {
-            entry["id"]: entry["command"][1:]
+            entry["id"]: entry["command"][3:]
             for entry in MANIFEST["actions"]
-            if entry["command"][0] == "scripts/plugin-action.sh"
+            if entry["command"][:3] == ["bin/multiverse", "plugin", "action"]
         }
         # import-python writes; it has its own test.
         self.assertEqual(set(actions), set(expected) | {"multiverse-import-python"})

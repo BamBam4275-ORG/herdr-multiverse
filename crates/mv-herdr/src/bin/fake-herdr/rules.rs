@@ -12,7 +12,7 @@
 use serde::Deserialize;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -44,6 +44,9 @@ struct Rule {
     pass: bool,
     /// Text to add at the end of a file.
     append: Option<Append>,
+    /// The end of this file gets all that the call reads on its standard
+    /// input, after the text of `append`.
+    append_stdin: Option<PathBuf>,
     #[serde(default)]
     sleep_ms: u64,
     /// Printed in this order, as far as they are given.
@@ -74,6 +77,19 @@ impl Rule {
                 .as_ref()
                 .is_none_or(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
     }
+
+    fn write_down(&self, input: &mut impl Read) {
+        if let Some(more) = &self.append {
+            append(&more.path, more.text.as_bytes());
+        }
+        if let Some(path) = &self.append_stdin {
+            let mut text = Vec::new();
+            input
+                .read_to_end(&mut text)
+                .expect("read the input of the stand-in");
+            append(path, &text);
+        }
+    }
 }
 
 fn same_call(wanted: &[String], given: &[String]) -> bool {
@@ -93,15 +109,13 @@ fn same_call(wanted: &[String], given: &[String]) -> bool {
 /// The end of this call, or `None` if the ordinary fake Herdr answers it.
 pub(super) fn answer(rules: &Rules, args: &[String]) -> Option<ExitCode> {
     if let Some(log) = &rules.log {
-        append(log, &format!("{}\n", args.join(" ")));
+        append(log, format!("{}\n", args.join(" ")).as_bytes());
     }
     let Some(rule) = rules.rules.iter().find(|rule| rule.fits(args)) else {
         eprintln!("the stand-in has no rule for: {}", args.join(" "));
         return Some(ExitCode::from(NO_RULE));
     };
-    if let Some(more) = &rule.append {
-        append(&more.path, &more.text);
-    }
+    rule.write_down(&mut std::io::stdin());
     if rule.pass {
         return None;
     }
@@ -117,12 +131,12 @@ pub(super) fn answer(rules: &Rules, args: &[String]) -> Option<ExitCode> {
 }
 
 /// One write, so that calls at the same time do not mix their lines.
-fn append(path: &Path, text: &str) {
+fn append(path: &Path, text: &[u8]) {
     OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|mut file| file.write_all(text))
         .expect("write the log of the stand-in");
 }
 
@@ -183,5 +197,25 @@ mod tests {
         }
         let misspelled = json!({"rules": [{"if_flie": "x"}]});
         assert!(serde_json::from_value::<Rules>(misspelled).is_err());
+    }
+
+    /// Fails if the input is dropped, comes before the text of `append`, or
+    /// takes the place of an earlier call, or if a rule without the key reads
+    /// its input.
+    #[test]
+    fn a_rule_keeps_the_input_of_each_call_after_its_own_text() {
+        let file = env::temp_dir().join(format!("mv-fake-herdr-stdin-{}", std::process::id()));
+        let append_text = json!({"path": file, "text": "request\n"});
+        let rule = |value: serde_json::Value| serde_json::from_value::<Rule>(value).unwrap();
+        let keeps = rule(json!({"append": append_text, "append_stdin": file}));
+        for input in ["one\n", "two\n"] {
+            keeps.write_down(&mut input.as_bytes());
+        }
+        let mut unread = "three\n".as_bytes();
+        rule(json!({"append": append_text})).write_down(&mut unread);
+        let kept = fs::read_to_string(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(kept, "request\none\nrequest\ntwo\nrequest\n");
+        assert_eq!(unread, "three\n".as_bytes());
     }
 }

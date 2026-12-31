@@ -159,7 +159,13 @@ fn prompt_files() -> BTreeMap<String, String> {
             if path.is_dir() {
                 folders.push(path);
             } else if path.extension().is_some_and(|extension| extension == "md") {
-                let name = path.strip_prefix(&root).unwrap().display().to_string();
+                // With `/` on every system, as the tests write it.
+                let name = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .display()
+                    .to_string()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
                 let text =
                     fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {name}: {e}"));
                 files.insert(name, text);

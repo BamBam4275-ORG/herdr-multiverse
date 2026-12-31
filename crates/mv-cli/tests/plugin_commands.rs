@@ -2,9 +2,6 @@
 //! `multiverse plugin action`. What the plugin commands print and run is
 //! compared with the scripts in `scripts/tests/test_plugin_parity.py`.
 
-// Unix only: its tests run the shell wrapper of the plugin.
-#![cfg(unix)]
-
 #[allow(dead_code)]
 mod support;
 
@@ -12,10 +9,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use support::{assert_code, manifest_dir, stderr, stdout, KillOnDrop, Sandbox};
+use support::{assert_code, stderr, stdout, Sandbox};
+#[cfg(unix)]
+use support::{manifest_dir, KillOnDrop};
 
 /// The built binary as `bin/multiverse` of a plugin checkout. A link, not a
 /// copy: a file this process has just written can be busy when it is started.
+/// Windows, where a link needs a right that few users have, gets a copy.
 /// Beside the sandbox, so that its snapshots do not read the program.
 struct Plugin {
     _temp: tempfile::TempDir,
@@ -32,8 +32,13 @@ impl Plugin {
             format!("version = \"{}\"\n", env!("CARGO_PKG_VERSION")),
         )
         .unwrap();
-        let binary = root.join("bin/multiverse");
+        let binary = root
+            .join("bin")
+            .join(format!("multiverse{}", std::env::consts::EXE_SUFFIX));
+        #[cfg(unix)]
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_multiverse"), &binary).unwrap();
+        #[cfg(windows)]
+        fs::copy(env!("CARGO_BIN_EXE_multiverse"), &binary).unwrap();
         Self {
             _temp: temp,
             binary,
@@ -55,8 +60,36 @@ fn unchanged(sandbox: &Sandbox, mut command: Command) -> Output {
     output
 }
 
+/// How every action and every step of an event ends on Windows: card
+/// `20261229-b-ca0f0b`.
+#[cfg(windows)]
+const NOT_ON_WINDOWS: &str = "plugin actions do not run on Windows yet";
+
+/// Fails if an action gets as far as its command, or changes a file, while the
+/// form of `MULTIVERSE_INVOCATION` on Windows is not decided.
+#[cfg(windows)]
+#[test]
+fn every_action_is_refused_on_windows() {
+    let (sandbox, plugin) = (Sandbox::new(), Plugin::new());
+    let project = sandbox.project.to_str().unwrap().to_owned();
+    for words in [
+        &["action", "start", "sandbox"][..],
+        &["action", "dispatch", &project, "task", "--yes"],
+        &["action", "status", "--write"],
+        &["action", "board"],
+    ] {
+        let output = unchanged(&sandbox, plugin.command(&sandbox, words));
+        assert_code(&output, 3);
+        let error = stderr(&output);
+        assert!(error.contains(NOT_ON_WINDOWS), "{words:?}: {error}");
+        assert_eq!(stdout(&output), "", "{words:?}");
+    }
+}
+
 /// Fails if the action skips `commands::run`: a retired Nexus session could
 /// then start projects through the plugin.
+// Unix only: no plugin action runs on Windows yet.
+#[cfg(unix)]
 #[test]
 fn the_nexus_guard_applies_to_the_action() {
     let (sandbox, plugin) = (Sandbox::new(), Plugin::new());
@@ -87,6 +120,8 @@ fn the_nexus_guard_applies_to_the_action() {
 }
 
 /// Fails if the action reaches the handler without the `--yes` check.
+// Unix only: no plugin action runs on Windows yet.
+#[cfg(unix)]
 #[test]
 fn dispatch_and_council_still_need_yes() {
     let (sandbox, plugin) = (Sandbox::new(), Plugin::new());
@@ -112,6 +147,8 @@ fn dispatch_and_council_still_need_yes() {
 }
 
 /// Fails if an inherited marker survives: `status --write` would write.
+// Unix only: no plugin action runs on Windows yet.
+#[cfg(unix)]
 #[test]
 fn an_inherited_read_only_marker_is_replaced() {
     let (sandbox, plugin) = (Sandbox::new(), Plugin::new());
@@ -164,6 +201,7 @@ fn seed_unrecorded_task(sandbox: &Sandbox) {
     fs::write(&log, open).unwrap();
 }
 
+#[cfg(unix)]
 fn recorded_outcomes(sandbox: &Sandbox) -> usize {
     let log = fs::read_to_string(sandbox.project.join(".multiverse/routing.log")).unwrap();
     log.matches("event=result").count()
@@ -181,12 +219,14 @@ fn with_event(mut command: Command, name: &str, payload: &str) -> Command {
     command
 }
 
+#[cfg(unix)]
 fn task_pane_exited(command: Command) -> Command {
     let payload = format!(r#"{{"data":{{"pane_id":"{TASK_PANE}"}}}}"#);
     with_event(command, "pane.exited", &payload)
 }
 
 /// The old script in the checkout of `plugin`, which starts the same program.
+#[cfg(unix)]
 fn old_script(sandbox: &Sandbox, plugin: &Plugin) -> Command {
     let scripts = plugin.binary.parent().unwrap().with_file_name("scripts");
     let script = scripts.join("reconcile-event.sh");
@@ -202,6 +242,7 @@ fn old_script(sandbox: &Sandbox, plugin: &Plugin) -> Command {
 
 /// Starts all of `commands` before it waits for the first; requires exit code
 /// 0 and returns how many reconciled, which only those print about.
+#[cfg(unix)]
 fn reconciled_at_once(commands: Vec<Command>) -> usize {
     let running: Vec<_> = commands
         .into_iter()
@@ -247,6 +288,16 @@ fn an_event_without_a_finished_task_does_nothing() {
     ] {
         let command = with_event(plugin.command(&sandbox, &["event"]), name, payload);
         let output = unchanged(&sandbox, command);
+        // Whether a pane belongs to a task is a question for a step, which
+        // Windows refuses. It must still change nothing.
+        #[cfg(windows)]
+        if payload.contains("w99:p99") {
+            assert_code(&output, 3);
+            assert_eq!(stdout(&output), "", "{name} {payload}");
+            let error = stderr(&output);
+            assert!(error.contains(NOT_ON_WINDOWS), "{name} {payload}: {error}");
+            continue;
+        }
         assert_code(&output, 0);
         assert_eq!(stdout(&output) + &stderr(&output), "", "{name} {payload}");
     }
@@ -254,6 +305,8 @@ fn an_event_without_a_finished_task_does_nothing() {
 
 /// Fails if events of one pane reconcile more than once, or record more than
 /// one outcome, or if the project of another task is touched.
+// Unix only: no step of a plugin event runs on Windows yet.
+#[cfg(unix)]
 #[test]
 fn six_events_at_once_give_one_reconcile() {
     let (sandbox, plugin) = (Sandbox::new(), Plugin::new());
@@ -269,6 +322,8 @@ fn six_events_at_once_give_one_reconcile() {
 
 /// Fails if one side does not read the stamp of the other: a checkout can have
 /// both while its manifest changes over.
+// Unix only: runs the shell script that the command replaces.
+#[cfg(unix)]
 #[test]
 fn the_script_and_the_command_respect_each_others_stamp() {
     for script_first in [true, false] {
@@ -295,6 +350,8 @@ fn the_script_and_the_command_respect_each_others_stamp() {
 /// Fails if a script and a command in the same instant disturb each other.
 /// They have different locks, so each side may reconcile once; the outcome is
 /// recorded once all the same.
+// Unix only: runs the shell script that the command replaces.
+#[cfg(unix)]
 #[test]
 fn the_script_and_the_command_at_once_record_one_outcome() {
     let (sandbox, plugin) = (Sandbox::new(), Plugin::new());

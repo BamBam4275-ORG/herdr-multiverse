@@ -1,4 +1,5 @@
 #!/bin/sh
+# Unused by the current manifest; retained for old callers, removed next release.
 # Event hook for `pane.agent_status_changed` and `pane.exited` (herdr-plugin.toml).
 # Herdr 0.9.5 has no interval event; this only wakes `multiverse tasks --reconcile`
 # sooner for the pane's project and never infers completion from Herdr's agent

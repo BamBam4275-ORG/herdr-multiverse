@@ -41,16 +41,21 @@ The default path is the same on Linux and macOS. Multiverse does not read
 `$XDG_CONFIG_HOME` or `~/Library/Application Support`. A leading `~` in
 `--config` or `MULTIVERSE_CONFIG` is expanded to your home directory.
 
-When Multiverse runs through Herdr, the plugin wrapper sets
+When Multiverse runs through Herdr, the plugin command sets
 `MULTIVERSE_CONFIG` from Herdr's config directory and ignores
 `~/.config/multiverse/config.toml` and `$XDG_CONFIG_HOME`. If the file is
-missing there, the wrapper exits 3 and does nothing else. A standalone
+missing there, the command exits 3 and does nothing else. A standalone
 `multiverse onboard` (run from a plain terminal, with no `--config`)
 writes `~/.config/multiverse/config.toml` and says
 `Config location (default location)`. That is the one file the plugin
-wrapper will not see: copy it to `$HERDR_PLUGIN_CONFIG_DIR/config.toml`,
+command will not see: copy it to `$HERDR_PLUGIN_CONFIG_DIR/config.toml`,
 or pass `--config` / export `MULTIVERSE_CONFIG`, if you also run through
 Herdr.
+
+Runtime actions, panes, and events call `bin/multiverse plugin ...` directly.
+For a linked checkout, [build and copy the binary before linking](install.md#local-development),
+and repeat that after source updates. A missing executable produces a launch
+failure; there is no first-action build. Managed installs still use the build hook.
 
 Fleet runtime state (locks, breakers, gauges, halt marker) lives in a
 separate directory. Inside Herdr that is `$HERDR_PLUGIN_STATE_DIR`.
@@ -330,7 +335,7 @@ outside Herdr. `multiverse start` works from any terminal. Run dispatches
 from a project's own pane, where `HERDR_PANE_ID` is set.
 
 <!-- source: crates/mv-config/src/load.rs (default_config_path, config_path,
-config_state_dir), scripts/plugin-action.sh, config.example.toml
+config_state_dir), crates/mv-engine/src/plugin.rs, config.example.toml
 ([accounts.*]), crates/mv-cli/src/commands/accounts.rs (account_state),
 crates/mv-cli/src/commands/check.rs (hub_project_note),
 crates/mv-cli/src/commands/doctor.rs (resolve_config_path),

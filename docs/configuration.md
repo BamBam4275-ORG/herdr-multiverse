@@ -1,7 +1,7 @@
 # Configuration
 
 Herdr Multiverse is pre-1.0. This page describes the configuration model
-the example file and plugin wrapper already encode. Field names may still
+the example file and plugin command already encode. Field names may still
 shift before `1.0.0` — the invariants below (file locations, placeholder
 handling, redaction) are the part that is expected to stay stable.
 
@@ -29,12 +29,17 @@ plugin checkout. Herdr provides two directories to every plugin action:
   lookup; delete it to force a fresh lookup. See
   [Upgrade to the latest release](install.md#upgrade-to-the-latest-release).
 
-The plugin wrapper (`scripts/plugin-action.sh`) requires those two
+The plugin command (`bin/multiverse plugin action`) requires those two
 directories to be absolute, points `MULTIVERSE_CONFIG` at
 `$HERDR_PLUGIN_CONFIG_DIR/config.toml`, points `MULTIVERSE_STATE_DIR` at
 `$HERDR_PLUGIN_STATE_DIR`, and refuses to start if the config file is
 missing (exit 3). It does not silently select a standalone global fleet
 config.
+
+Runtime actions, panes, and events call `bin/multiverse plugin ...` directly.
+For a linked checkout, [build and copy the binary before linking](install.md#local-development),
+and repeat that after source updates. A missing executable produces a launch
+failure; there is no first-action build. Managed installs still use the build hook.
 
 `dispatch` and `council` export `MULTIVERSE_CONFIG`, `MULTIVERSE_STATE_DIR`,
 `HERDR_PLUGIN_CONFIG_DIR`, and `HERDR_PLUGIN_STATE_DIR` into every worker
@@ -55,7 +60,7 @@ directory. Stale inherited plugin directory values are replaced.
 When you invoke `bin/multiverse` directly (local development and the
 conformance test harness), `MULTIVERSE_CONFIG` and
 `MULTIVERSE_STATE_DIR` override the default locations the same way.
-In a Herdr-managed install the plugin wrapper and dispatch already
+In a Herdr-managed install the plugin command and dispatch already
 export them.
 
 Without `--config` or `MULTIVERSE_CONFIG`, a standalone invocation refuses
@@ -2699,13 +2704,13 @@ which accounts a role's chain draws from, per project.
 
 | Variable | Purpose | Used by |
 |---|---|---|
-| `HERDR_PLUGIN_CONFIG_DIR` | Herdr-provided directory for `config.toml`; dispatch and council export the parent of their resolved config file on both launch routes | `scripts/plugin-action.sh`; `RealDispatchStore::prepare` / `render_card` |
-| `HERDR_PLUGIN_STATE_DIR` | Herdr-provided directory for runtime state; dispatch and council export their resolved fleet state directory on both launch routes | `scripts/plugin-action.sh`; `RealDispatchStore::prepare` / `render_card` |
+| `HERDR_PLUGIN_CONFIG_DIR` | Herdr-provided directory for `config.toml`; dispatch and council export the parent of their resolved config file on both launch routes | `mv_engine::plugin`; `RealDispatchStore::prepare` / `render_card` |
+| `HERDR_PLUGIN_STATE_DIR` | Herdr-provided directory for runtime state; dispatch and council export their resolved fleet state directory on both launch routes | `mv_engine::plugin`; `RealDispatchStore::prepare` / `render_card` |
 | `HERDR_PLUGIN_ROOT` | Root of the installed plugin checkout (binary, scripts) | prompt/template resolution |
-| `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin wrapper sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
-| `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin wrapper sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |
-| `MULTIVERSE_INVOCATION` | The command a pane uses to re-invoke Multiverse; set by the start action | plugin wrapper, Nexus seed renderer |
-| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` and `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `sweep --tick` skips live `grok` probes; `status --write` is refused with exit 1 before refreshing usage providers or writing `status.json`; `check` skips its newer-release lookup; `web` only shows the cards; `heavy run` still joins the FIFO queue | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `status`; `check`; `web`; `heavy` |
+| `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin command sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin command; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
+| `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin command sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin command; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |
+| `MULTIVERSE_INVOCATION` | The command a pane uses to re-invoke Multiverse; set by the start action | plugin command, Nexus seed renderer |
+| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` and `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `sweep --tick` skips live `grok` probes; `status --write` is refused with exit 1 before refreshing usage providers or writing `status.json`; `check` skips its newer-release lookup; `web` only shows the cards; `heavy run` still joins the FIFO queue | plugin command; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `status`; `check`; `web`; `heavy` |
 | `MULTIVERSE_ALLOW_TEMP_PROJECTS` | `1` lets `start` run when every configured project is under a temporary directory; only test and rehearsal sandboxes set it. `check` also skips its newer-release lookup when it is `1` | `start`; `check`; test harnesses |
 | `MULTIVERSE_PROMPTS_DIR` | Override embedded `prompts/` | `mv-engine::prompts` |
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
