@@ -558,7 +558,11 @@ fn onboard_without_questions_writes_a_config_with_seats_and_project() {
         "{text}"
     );
 
-    let loaded = mv_config::load::load_config(&config).unwrap();
+    // Only the program itself loads it: this process has no state folder of
+    // its own, which the hub project's default path needs.
+    let config_word = config.to_str().unwrap();
+    assert_code(&sandbox.cli(&["projects", "--config", config_word]), 0);
+    let written: toml::Table = fs::read_to_string(&config).unwrap().parse().unwrap();
     let home = sandbox.root.join("home");
     for (seat, folder) in [
         ("claude-personal", ".claude-personal"),
@@ -566,14 +570,14 @@ fn onboard_without_questions_writes_a_config_with_seats_and_project() {
         ("grok", ".grok"),
     ] {
         assert_eq!(
-            loaded.accounts[seat].config_dir.as_raw(),
-            home.join(folder).to_str().unwrap(),
+            written["accounts"][seat]["config_dir"].as_str(),
+            home.join(folder).to_str(),
             "{seat}"
         );
     }
     assert_eq!(
-        loaded.projects["first"].path.as_raw(),
-        sandbox.project.to_str().unwrap()
+        written["projects"]["first"]["path"].as_str(),
+        sandbox.project.to_str()
     );
     assert!(!sandbox.root.join("fake-herdr.json").exists());
 }
