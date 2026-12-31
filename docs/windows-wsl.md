@@ -1,8 +1,8 @@
 # Multiverse on Windows through WSL
 
-Multiverse does not run on Windows itself yet. Native Windows support is
-planned, but there is no date. Until then, you can run the Linux version
-inside WSL. This page is a stopgap for that.
+On Windows itself Multiverse cannot start agents yet: only a part of it works
+([Windows (preview)](install.md#windows-preview)). Until it can, you can run
+the Linux version inside WSL. This page is a stopgap for that.
 
 WSL (Windows Subsystem for Linux) is a Microsoft feature that runs a real
 Linux system, such as Ubuntu, inside Windows.

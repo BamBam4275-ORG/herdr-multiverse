@@ -186,7 +186,14 @@ tags.
   `scripts/ci/test_workflows.py`. `build-darwin`
   cross-compiles `aarch64-apple-darwin` and `x86_64-apple-darwin` on
   `macos-latest` (`rustup target add` via dtolnay/rust-toolchain). Each
-  leg packages a `.tar.gz` plus a `.sha256`. `provenance` and `release`
+  leg packages a `.tar.gz` plus a `.sha256`. `build-windows` builds
+  `x86_64-pc-windows-msvc`, packs both programs with
+  `scripts/release/package.sh --windows-zip`, tries them from the zip in an
+  empty home, and keeps the zip for 14 days as the artifact
+  `preview-x86_64-pc-windows-msvc`. It is not a release asset and has no
+  attestation; `provenance` and `release` do not wait for it, so the run can be
+  red although the release is published: look at **publish release**. It becomes
+  an asset only after a trial on a real PC. `provenance` and `release`
   (`gh release create`) run on `ubuntu-latest`. `actions/upload-artifact`,
   `actions/download-artifact`, `actions/attest-build-provenance`, and
   `gh release create` remain part of the release flow. CI, conformance,
