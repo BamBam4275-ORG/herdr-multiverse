@@ -9,6 +9,114 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.89] - 2026-12-30
+
+Upgrade notes: nothing to do on macOS and Linux; running coordinators and lanes
+need no reseed and no new dispatch. Most of this release prepares Windows, where
+Multiverse still cannot start agents and has no download: see "Windows
+(preview)" in `docs/install.md`.
+
+### Added
+
+- Windows: the fleet commands no longer depend on Unix. Reading works
+  (`status`, `tasks`, `workers`, `board`, `web`, `heavy status`, the queue
+  listing and `--dry-run`). What is not done there yet stops before it writes
+  anything and says so: a real `dispatch` or `council`,
+  `tasks --reclaimable --yes` and `--close-stranded --yes`, and every `heavy`
+  command that runs a process. Nothing changes on macOS and Linux.
+- Windows: the engine's trust, permission, brief, queue, directive, breaker,
+  Nexus seed and project rename code no longer depends on Unix. What cannot be
+  done safely there yet is refused with the reason: every Codex and Grok lane,
+  because the form in which they compare Windows paths is not known, and also
+  `projects rename --path` and `heavy suite-rule`. Nothing changes on macOS
+  and Linux.
+- CLI: `plugin open dashboard|pickers` and `plugin pane dashboard|pickers` in
+  the hidden command group `multiverse plugin`, which behave as the plugin
+  scripts `open-dashboard.sh`, `open-pickers.sh`, `dashboard-pane.sh` and
+  `pickers-pane.sh`. `plugin open` gives `herdr pane list` 30 seconds. The
+  plugin manifest does not use them yet.
+- CLI: `multiverse timer install|status|refresh|uninstall` works on Windows. It
+  makes one task for each job in Task Scheduler, for the current user, without a
+  password or administrator rights. The settings of a job are in a private file
+  and not in the task. Without the helper described below, a console window is
+  open while a job runs. The status job runs once a minute at most
+  (`docs/configuration.md`, "Host timer on Windows").
+- Windows: `worktrees --prune --yes` and `worktrees --merge` work, with the same
+  checks and refusals as on macOS and Linux. Windows does not list the processes
+  that work in a lane, but it does not rename a folder that one works in or has
+  a file open in. So the removal starts by renaming the lane, and a lane in use
+  is kept with a message that says what to close. If a run is cut short, the
+  next `--prune --yes` or `--merge` gives the lane its name back or finishes the
+  removal, and says so. Shared cargo build folders are not freed there yet.
+- Windows: git is told to handle paths of more than 260 characters.
+- CLI: `plugin event` in the hidden command group `multiverse plugin`, which
+  behaves as the plugin script `reconcile-event.sh`: it records the outcome of
+  the task whose pane an event names, at most once per task in 5 seconds
+  (`MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS`). Script and command read each
+  other's stamps, so both can run side by side. The plugin manifest does not
+  use it yet.
+- `mv-state` builds and is tested on Windows: the routing log, tasks, mail,
+  queues, halts, grants, scratch panes, lanes and the heavy queue keep their
+  file formats, and files written on one system are read on the other.
+- On Windows, task ids that it cannot keep as a file name, such as `nul` or
+  `t1.`, are refused. Nothing changes on Unix.
+- Windows: the setup commands of `multiverse` and the board's watch mode no
+  longer depend on Unix: config, projects, seats, backlog, review policy,
+  queue, grants, notifications, `doctor`, `check`, `inspect` and `onboard`.
+  Every config file they write there is private. What cannot work there yet is
+  refused before anything is written, and says so: `start`, `up`,
+  `onboard --start`, `accounts statusline --install` and `plugin pane`. Nothing
+  changes on macOS and Linux.
+- Windows: `multiverse-quiet.exe`, a small helper that runs the jobs of
+  `multiverse timer` without opening a window. `timer install` uses it when it is
+  beside `multiverse.exe` and otherwise says that a window will open; `status` and
+  `refresh` name the program that is used, and `status` says so if the helper
+  disappears. Other systems, their archives and `cargo install` do not get it.
+- Windows: a release run also builds a preview zip with both programs and the
+  licence files, and keeps it for 14 days as an artifact of that run. It is not a
+  release asset, and its failure does not stop a release. The programs carry their
+  name and version, accept paths of more than 260 characters if the PC does, need
+  no Visual C++ package, and are not signed. See "Windows (preview)" in
+  `docs/install.md`.
+
+### Fixed
+
+- A finished task no longer reconciles the wrong project when its project's name
+  holds a tab or another control character. The plugin event now does nothing for
+  such a project; `multiverse tasks <project> --reconcile` still works.
+- On Windows, a heavy slot is looked at and taken in the queue folder that is
+  held open. If that folder was replaced meanwhile, this is an error and not a
+  free slot, and a refused attempt leaves no slot file behind.
+- On Windows, creating or tightening a private folder, also for a lock file,
+  refuses a link or junction anywhere on the way, before anything behind it is
+  created or changed.
+- On Windows, a queue file is removed through the handle that was checked, so a
+  file that takes its name meanwhile stays.
+- On Unix, a lock that the system refuses with `EACCES` is again an error when a
+  sweep starts or a heavy ticket is queued, instead of a sweep or ticket that
+  seems to be running already.
+- Windows: `doctor` no longer says that the sweep timer is not supported, and
+  `check` no longer advises `multiverse start`, which Windows refuses.
+  `check --verbose` names what it does not look at there: idle sleep and
+  leftover temporary copies.
+- Windows: `add` recognises a project that the config names in another
+  spelling, such as `c:/code/app` for `C:\Code\app`, and does not register
+  it twice.
+- Windows: `onboard` writes a `~/…` answer with one kind of separator and says
+  that `start`, `up` and `dispatch` are not supported yet; the plan of
+  `new --dry-run` says that the start will be left out.
+- Windows: every path the program builds, in prompts, briefs, reports and
+  records, has `\` between all its parts instead of a mix of `\` and `/`. A
+  prompt, a session's folder or a record written with either separator still
+  belongs to the same lane.
+- Windows: the outcome recorded for a task whose pane is gone names its
+  `result.md` with `/` in the path, as records on every other system do.
+- Windows: a usage provider of the kind `http-json` starts the `curl` that `check`
+  and `doctor` report, the first one on `PATH`, instead of the one in the system
+  folder of Windows. Nothing changes on macOS and Linux.
+- On Windows, `inspect` accepts paths with a drive letter, and reading a
+  directive no longer fails while the directive is being replaced.
+
 ## [0.1.88] - 2026-12-30
 
 Upgrade notes: a running lane keeps the lane guard it was started with, so
