@@ -1249,7 +1249,7 @@ fn worktrees_prune_sweeps_recorded_orphans_without_deleting_unique_work() {
         .join(".git")
         .join("refs")
         .join("heads")
-        .join(format!("{merged_branch}"))
+        .join(merged_branch)
         .exists());
     assert_eq!(
         worktree_git(&sandbox, &["rev-parse", "refs/multiverse/archive/patch"]),
