@@ -36,9 +36,6 @@
 //!
 //! Run with `cargo test -p mv-cli --test probe_determinism --locked`.
 
-// Unix only: its tests start agents, which is not supported on Windows yet.
-#![cfg(unix)]
-
 // This test only needs `Sandbox::new`/`cli`/`command`/`task_dirs`/
 // `assert_code`; `support`'s other helpers exist for other integration
 // binaries' own coverage and would otherwise warn as unused here, as
@@ -242,16 +239,8 @@ fn restore_status(hidden_path: &Path, status_path: &Path) {
     fs::rename(hidden_path, status_path).expect("hidden status file must still exist");
 }
 
-/// A bare `dispatch --yes --timeout 2` (no `--wait`) against a fresh
-/// sandbox: exactly one new task, exactly one new live agent (on top of
-/// `Shape::Agent`'s own seeded demo fleet, present even in a fresh
-/// sandbox). Confirms the Seer ruling's own inferred baseline along the
-/// way — a successful fake dispatch leaves the new task `unrecorded`
-/// (status file accepted, no `event=result`) rather than something this
-/// file's later mutations would misread.
-fn dispatch_bare(sandbox: &Sandbox) -> (String, String) {
-    let before = live_pane_ids(sandbox);
-
+#[cfg(unix)]
+fn run_scout(sandbox: &Sandbox) {
     let output = sandbox.cli(&[
         "dispatch",
         sandbox.project.to_str().unwrap(),
@@ -263,6 +252,25 @@ fn dispatch_bare(sandbox: &Sandbox) -> (String, String) {
         "--yes",
     ]);
     assert_code(&output, 0);
+}
+
+/// Windows refuses `dispatch`. The probes only read what one leaves behind.
+#[cfg(windows)]
+fn run_scout(sandbox: &Sandbox) {
+    sandbox.seed_finished_scout();
+}
+
+/// A bare `dispatch --yes --timeout 2` (no `--wait`) against a fresh
+/// sandbox: exactly one new task, exactly one new live agent (on top of
+/// `Shape::Agent`'s own seeded demo fleet, present even in a fresh
+/// sandbox). Confirms the Seer ruling's own inferred baseline along the
+/// way — a successful fake dispatch leaves the new task `unrecorded`
+/// (status file accepted, no `event=result`) rather than something this
+/// file's later mutations would misread.
+fn dispatch_bare(sandbox: &Sandbox) -> (String, String) {
+    let before = live_pane_ids(sandbox);
+
+    run_scout(sandbox);
 
     let dirs = sandbox.task_dirs();
     assert_eq!(

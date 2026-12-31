@@ -351,7 +351,7 @@ jobs:
       # The test profile adds the unit tests.
       - run: cargo check -p mv-cli --locked --target x86_64-pc-windows-gnu --bins
       - run: cargo clippy -p mv-cli --locked --target x86_64-pc-windows-gnu --bins -- -D warnings
-      - run: cargo clippy -p mv-cli --locked --target x86_64-pc-windows-gnu --bins --test activity_worktrees_accounts --test check_doctor_usage_providers --test command_exit_codes --test doctor --test input_and_source --test lane_run --test new_path_spelling --test plugin_config_fallback --test projects_rename --test prune_regenerable --test setup_and_records --test status_feed --test timer_dry_run --profile test --all-features -- -D warnings
+      - run: cargo clippy -p mv-cli --locked --target x86_64-pc-windows-gnu --bins --test activity_worktrees_accounts --test admission_store_edges --test breaker_auto_close --test check_doctor_usage_providers --test command_exit_codes --test doctor --test input_and_source --test lane_run --test legacy_name_guard --test new_path_spelling --test nexus_claim --test notify_delivery --test plugin_commands --test plugin_config_fallback --test probe_determinism --test projects_rename --test prompt_commands --test prune_regenerable --test roster_retired_key --test setup_and_records --test single_seat_surfaces --test status_feed --test timer_dry_run --test unnamed_nexus --profile test --all-features -- -D warnings
 
   windows-core:
     name: mv-core, mv-config, mv-herdr, mv-state, mv-engine, mv-board and mv-cli Windows MSVC tests
@@ -379,7 +379,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine -p mv-board --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
       # One test makes, reads and deletes a task of a random name.
-      - run: cargo test -p mv-cli --bins --test activity_worktrees_accounts --test check_doctor_usage_providers --test command_exit_codes --test doctor --test input_and_source --test lane_run --test new_path_spelling --test plugin_config_fallback --test projects_rename --test prune_regenerable --test setup_and_records --test status_feed --test timer_dry_run --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
+      - run: cargo test -p mv-cli --bins --test activity_worktrees_accounts --test admission_store_edges --test breaker_auto_close --test check_doctor_usage_providers --test command_exit_codes --test doctor --test input_and_source --test lane_run --test legacy_name_guard --test new_path_spelling --test nexus_claim --test notify_delivery --test plugin_commands --test plugin_config_fallback --test probe_determinism --test projects_rename --test prompt_commands --test prune_regenerable --test roster_retired_key --test setup_and_records --test single_seat_surfaces --test status_feed --test timer_dry_run --test unnamed_nexus --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
         env:
           MULTIVERSE_TEST_TASK_SCHEDULER: "1"
           # The tests build fake-herdr: into the same folder, not once more.

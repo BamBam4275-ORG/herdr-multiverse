@@ -142,8 +142,6 @@ fn activity_recipient_is_hub(sandbox: &Sandbox) {
 /// Card `20261115-b-51cb75`: `send --ask` must still land the post when the
 /// notify hook (`curl`) cannot be found on `PATH` — a warning names what
 /// failed, the post is unaffected, and the command still exits 0.
-// Unix only: Windows can find the system curl even with an empty PATH.
-#[cfg(unix)]
 #[test]
 fn activity_send_ask_delivers_and_warns_when_the_notify_hook_binary_is_missing() {
     let sandbox = Sandbox::new();
@@ -1462,10 +1460,12 @@ fn worktrees_prune_removes_only_the_recorded_trust_entries_of_gone_lanes() {
         entry(&lanes.join(pruned)),
         entry(&lanes.join(killed))
     );
-    fs::write(&store, &before).unwrap();
+    // Windows replaces only a store that is private.
+    mv_core::atomic::create_owner_read_write_only(&store, before.as_bytes()).unwrap();
     let broken = vendor.join("broken");
     fs::create_dir(&broken).unwrap();
-    fs::write(broken.join("config.toml"), "not [ valid").unwrap();
+    mv_core::atomic::create_owner_read_write_only(&broken.join("config.toml"), b"not [ valid")
+        .unwrap();
 
     let state = sandbox.root.join("runtime");
     fs::create_dir_all(&state).unwrap();
@@ -2165,7 +2165,8 @@ fn worktrees_prune_is_a_plan_until_yes() {
         "[projects.{}]\ntrust_level = \"trusted\"\n",
         serde_json::to_string(&trusted.display().to_string()).unwrap()
     );
-    fs::write(&store, &entry).unwrap();
+    // Windows replaces only a store that is private.
+    mv_core::atomic::create_owner_read_write_only(&store, entry.as_bytes()).unwrap();
     let trust = state
         .join("lane-trust")
         .join(guard.strip_prefix(state.join("lane-guard")).unwrap());
@@ -2561,7 +2562,8 @@ fn worktrees_prune_lane_removes_the_trust_entries_of_the_lanes_it_removed() {
         });
         fs::write(dir.join(format!("codex-{name}.json")), record.to_string()).unwrap();
     }
-    fs::write(&store, &entries).unwrap();
+    // Windows replaces only a store that is private.
+    mv_core::atomic::create_owner_read_write_only(&store, entries.as_bytes()).unwrap();
 
     let named = ["--lane", LANE_A, "--lane", LANE_C];
     let line =
