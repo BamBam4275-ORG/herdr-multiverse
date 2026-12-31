@@ -186,6 +186,99 @@ jobs:
         if: always()
         run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
+  # A preview, not a release asset: it is only an artifact of this run, without
+  # an attestation. It becomes an asset after somebody has tried it on a real PC.
+  # Until then nothing may wait for it, so that a failure here cannot stop a
+  # release, and its name must not start with `release-`: the two jobs below take
+  # every such artifact.
+  build-windows:
+    name: preview (x86_64-pc-windows-msvc)
+    needs: verify-version
+    timeout-minutes: 30
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build
+        run: sh scripts/build.sh "$TARGET"
+
+      - name: Package zip and checksum
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/preview"
+          sh scripts/release/package.sh --windows-zip "target/$TARGET/release" \
+            "$RUNNER_TEMP/preview/multiverse-$TARGET.zip"
+          cd "$RUNNER_TEMP/preview"
+          sha256sum -c "multiverse-$TARGET.zip.sha256"
+
+      - name: Try the programs from the zip in an empty home
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $programs = Join-Path $env:RUNNER_TEMP 'unpacked'
+          $testHome = Join-Path $env:RUNNER_TEMP 'home'
+          Expand-Archive (Join-Path $env:RUNNER_TEMP "preview/multiverse-$env:TARGET.zip") $programs
+          New-Item -ItemType Directory $testHome | Out-Null
+          foreach ($name in 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA') {
+            Set-Item "env:$name" $testHome
+          }
+          # There is no Herdr here, and none may be found.
+          $env:HERDR_BIN_PATH = Join-Path $testHome 'no-herdr.exe'
+          Set-Location $testHome
+          $program = Join-Path $programs 'multiverse.exe'
+          $quiet = Join-Path $programs 'multiverse-quiet.exe'
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+
+          foreach ($file in $program, $quiet) {
+            $shown = (Get-Item $file).VersionInfo.ProductVersion
+            if ($shown -ne $version) { throw "$file shows the version '$shown'" }
+            $bytes = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($file))
+            if (-not $bytes.Contains('longPathAware')) { throw "$file has no manifest" }
+            if ($bytes -match 'vcruntime\d|api-ms-win-crt-') { throw "$file needs a C runtime: $($Matches[0])" }
+          }
+
+          $output = (& $program --version) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $output -ne "multiverse $version") {
+            throw "--version ended with $LASTEXITCODE and said: $output"
+          }
+
+          # An empty home has no config, so doctor must run to its end and say so.
+          $output = (& $program doctor) -join "`n"
+          $code = $LASTEXITCODE
+          Write-Output $output
+          if ($code -ne 1 -or $output -notmatch 'Doctor found \d+ issue') { throw "doctor ended with $code" }
+
+          # Wrong words, so that it starts nothing.
+          $code = (Start-Process $quiet 'no-job' -Wait -PassThru).ExitCode
+          if ($code -ne 2) { throw "multiverse-quiet.exe ended with $code" }
+          exit 0
+
+      # GitHub service retained for releases on GitHub-hosted runners.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-x86_64-pc-windows-msvc
+          path: |
+            ${{ runner.temp }}/preview/multiverse-x86_64-pc-windows-msvc.zip
+            ${{ runner.temp }}/preview/multiverse-x86_64-pc-windows-msvc.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
   provenance:
     name: attest build provenance
     needs: [build-linux, build-darwin]
@@ -296,7 +389,7 @@ jobs:
   # `needs` listing every job.
   runnerless-rerun:
     name: request runnerless rerun
-    needs: [verify-version, build-linux, build-darwin, provenance, release]
+    needs: [verify-version, build-linux, build-darwin, build-windows, provenance, release]
     timeout-minutes: 5
     if: always() && github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest

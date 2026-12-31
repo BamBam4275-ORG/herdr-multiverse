@@ -725,6 +725,7 @@ test && target_os = "macos"	crates/mv-engine/src/runner/platform.rs	tests::a_san
 test && target_os = "macos"	crates/mv-engine/src/runner/platform.rs	tests::a_sandboxed_reader_writes_project_state_and_its_own_seat_state
 test && unix	crates/mv-board/src/watch.rs	tests::terminal_cleanup_child
 test && unix	crates/mv-board/src/watch.rs	tests::terminal_restores_after_setup_failure_error_and_render_panic
+test && unix	crates/mv-cli/src/bin/multiverse-quiet.rs	tests::a_link_is_refused
 test && unix	crates/mv-cli/src/commands/accounts.rs	tests::capped_same_vendor_main_and_sibling_rows_show_their_own_gauge_state
 test && unix	crates/mv-cli/src/commands/accounts.rs	tests::grok_usage_read_paths_never_spawn_grok_bin_while_plain_usage_does
 test && unix	crates/mv-cli/src/commands/accounts.rs	tests::listing_a_capped_seat_calls_herdr_agent_list_exactly_once

@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 description = "The multiverse binary: clap argument parsing and the exception-to-exit-code boundary. No business rules."
 publish = false
+# `cargo run` counts the second program too, even when it is not built.
+default-run = "multiverse"
 
 [lints]
 workspace = true
@@ -15,7 +17,17 @@ workspace = true
 name = "multiverse"
 path = "src/main.rs"
 
+# Only the Windows package has this one. Cargo cannot tie a program to a system,
+# so it needs a feature: without it, neither a build nor `cargo install` makes it.
+[[bin]]
+name = "multiverse-quiet"
+path = "src/bin/multiverse-quiet.rs"
+required-features = ["quiet-timer"]
+
 [features]
+# Builds `multiverse-quiet`, which starts the timer's jobs without a window on
+# Windows. It changes nothing in `multiverse`.
+quiet-timer = []
 # Only fixture builds may substitute the service-manager query executable.
 test-heavy-suite = []
 

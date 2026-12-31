@@ -134,6 +134,17 @@ fn fixture() -> Fixture {
     Fixture { dir, host }
 }
 
+/// Put a file with the name of the program beside the host's own one, and the
+/// helper too. Returns the path of the helper.
+fn with_quiet(f: &Fixture) -> PathBuf {
+    let program = Path::new(&f.host.program[0]);
+    let quiet = program.with_file_name(QUIET);
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::write(program, "").unwrap();
+    fs::write(&quiet, "").unwrap();
+    quiet
+}
+
 fn timer_args(words: &[&str]) -> ArgMatches {
     let matches = crate::args::command()
         .try_get_matches_from(["multiverse", "timer"].iter().chain(words))
@@ -214,6 +225,99 @@ fn install_registers_one_task_per_job_with_every_setting_we_promise() {
         assert!(xml.contains("plugin &amp; co"), "{xml}");
         assert!(element(xml, "Description").unwrap().contains(MARKER));
     }
+}
+
+/// Fails if the helper is not used although it is there, if it gets another word
+/// than the job, or if one of the commands does not say which program is used.
+#[test]
+fn the_helper_is_used_when_it_is_beside_the_program() {
+    let f = fixture();
+    let mut tasks = FakeScheduler::default();
+    let opens = format!("{} (a window will open during every run", f.host.program[0]);
+    let says = |tasks: &mut FakeScheduler, words: &[&str], text: &str| {
+        let (result, out) = exec(&f.host, tasks, words);
+        result.unwrap();
+        out.matches(text).count()
+    };
+    let mut preview = BOTH.to_vec();
+    preview.push("--dry-run");
+    assert_eq!(says(&mut tasks, &preview, &opens), 1);
+    assert_eq!(says(&mut tasks, &BOTH, &opens), 1);
+
+    let quiet = with_quiet(&f);
+    let none = format!("{} (without a window)", quiet.display());
+    // It came later: the tasks stay as they are until the next `install`.
+    assert_eq!(says(&mut tasks, &["status"], &opens), 2);
+    assert_eq!(says(&mut tasks, &["refresh"], &opens), 2);
+    assert_eq!(says(&mut tasks, &preview, &none), 1);
+    assert_eq!(says(&mut tasks, &BOTH, &none), 1);
+    for (name, job) in [
+        (sweep_task(), "sweep-tick"),
+        (status_task(), "status-write"),
+    ] {
+        let xml = &tasks.tasks[&name];
+        assert_eq!(starts(xml), Some(quiet.clone()));
+        assert_eq!(element(xml, "Arguments"), Some(job));
+    }
+    assert_eq!(says(&mut tasks, &["status"], &none), 2);
+    assert_eq!(says(&mut tasks, &["refresh"], &none), 2);
+}
+
+/// Fails if the helper is chosen where it would refuse to start the program: one
+/// of the two is not a regular file, or the program has another name.
+#[test]
+fn a_helper_that_could_not_start_the_program_is_not_used() {
+    let f = fixture();
+    let program = PathBuf::from(&f.host.program[0]);
+    let quiet = with_quiet(&f);
+    assert_eq!(quiet_beside(&program), Some(quiet.clone()));
+    let other = program.with_file_name("other.exe");
+    fs::write(&other, "").unwrap();
+    assert_eq!(quiet_beside(&other), None);
+    for path in [&program, &quiet] {
+        fs::remove_file(path).unwrap();
+        assert_eq!(quiet_beside(&program), None);
+        fs::create_dir(path).unwrap();
+        assert_eq!(quiet_beside(&program), None);
+        fs::remove_dir(path).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    assert_eq!(quiet_beside(&program), Some(quiet));
+}
+
+/// Fails if a timer whose helper is gone passes for a working one, or if `refresh`
+/// touches it.
+#[test]
+fn a_helper_that_is_gone_is_told() {
+    let f = fixture();
+    let quiet = with_quiet(&f);
+    let mut tasks = FakeScheduler::default();
+    exec(&f.host, &mut tasks, &BOTH).0.unwrap();
+    fs::write(f.host.log_path(), "a run\n").unwrap();
+    fs::remove_file(&quiet).unwrap();
+    let gone = format!("{} is missing", quiet.display());
+
+    let (result, out) = exec(&f.host, &mut tasks, &["status"]);
+    result.unwrap();
+    assert_eq!(out.matches(&gone).count(), 2, "{out}");
+    let line = format!("\nloaded: no ({} cannot start)\n", sweep_task());
+    assert!(out.contains(&line), "{out}");
+    assert!(
+        out.ends_with("backup tick: needed (timer not loaded)\n"),
+        "{out}"
+    );
+
+    let changes = tasks.changes().len();
+    let error = refusal(&f.host, &mut tasks, &["refresh"]);
+    assert!(error.contains(&gone), "{error}");
+    assert_eq!(tasks.changes().len(), changes);
+
+    // `install` goes back to the program itself.
+    let (result, out) = exec(&f.host, &mut tasks, &BOTH);
+    result.unwrap();
+    assert!(out.contains("a window will open"), "{out}");
+    let xml = &tasks.tasks[&sweep_task()];
+    assert_eq!(starts(xml), Some(PathBuf::from(&f.host.program[0])));
 }
 
 /// Fails if the first run is not one interval after `install`.

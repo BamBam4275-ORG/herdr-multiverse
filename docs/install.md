@@ -17,9 +17,9 @@ need.
 | Linux | x86_64 | `x86_64-unknown-linux-gnu` |
 | Linux | aarch64 | `aarch64-unknown-linux-gnu` |
 
-Multiverse does not run on Windows itself yet. Native support is planned,
-but there is no date. Until then, see
-[Multiverse on Windows through WSL](windows-wsl.md).
+On Windows itself only a part of Multiverse works, and there is no download
+yet: see [Windows (preview)](#windows-preview). To run a fleet on a Windows PC,
+use [Multiverse on Windows through WSL](windows-wsl.md).
 
 The Linux release binaries need glibc 2.31 or newer (Ubuntu 20.04,
 Debian 11, RHEL 9, or later). The release workflow builds them in an Ubuntu
@@ -31,6 +31,61 @@ CI runs `cargo deny check` with all features against these four release
 targets, as configured in `deny.toml`'s `[graph]` section. Dependencies used
 only on other platforms are outside this policy check. Keep that target list
 in sync with the release matrix and `herdr-plugin.toml`'s supported platforms.
+
+## Windows (preview)
+
+`multiverse.exe` runs on 64-bit Windows, but it cannot start agents there yet, so
+it cannot run a fleet. It is tested in CI and has not been tried on a real PC.
+
+| | |
+|---|---|
+| **Works** | Reading: `status`, `tasks`, `workers`, `board`, `web`, `check`, `doctor`, `inspect`, `heavy status`. Setup and records: config, projects, seats, backlog, review policy, grants, `onboard`. Also `worktrees --merge` and `--prune --yes`, and `timer`. |
+| **Refused** | `start`, `up`, `onboard --start`, and a real `dispatch` or `council` (their `--dry-run` works). Every Codex or Grok lane. Closing tasks with `tasks --reclaimable --yes` or `--close-stranded --yes`. Every `heavy` command that runs a process, and `heavy suite-rule`. `projects rename --path`, `accounts statusline --install`, and the plugin's actions and panes. |
+
+A refused command stops before it changes anything and says so. The Herdr plugin
+does not list Windows as a platform, so `herdr plugin install` does not work there.
+
+### Build it on Windows
+
+There is no published download. Each release run builds a preview zip, but keeps it
+only for 14 days as an artifact of that run, for people who test it. It is not a
+release asset and has no attestation.
+
+To build it yourself, install Git, [Rust](https://rustup.rs) and the
+[C++ build tools](https://rust-lang.github.io/rustup/installation/windows-msvc.html)
+that Rust asks for. Then, in a checkout of this repository:
+
+```powershell
+cargo build --release --locked -p mv-cli --features quiet-timer
+```
+
+This makes two programs in `target\release`. Keep them in one folder:
+
+- `multiverse.exe` is the program.
+- `multiverse-quiet.exe` lets the [host timer](configuration.md#host-timer-on-windows)
+  run without opening a window. Without `--features quiet-timer` it is not built,
+  and a window opens during every run.
+
+A PC other than the one that built them may also need Microsoft's
+[Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+The programs in the preview zip do not: they contain the C runtime.
+
+### Windows warns about the programs
+
+The programs are not signed: the project has no certificate for signing code. For a
+file that came from the internet, Microsoft Defender SmartScreen may therefore say
+that it does not recognise the app. It goes by the
+[reputation](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+of a file, and each new version of an unsigned file starts with none. Smart App
+Control on Windows 11 can block unsigned programs altogether, even ones that you
+built yourself. The warning says nothing about what is in the file: compare a zip
+with its `.sha256` file, and do not run one from anywhere else.
+
+### Paths of more than 260 characters
+
+Both programs accept them if the PC does. That is a
+[setting of Windows](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation)
+which is off by default.
 
 ## Install via Herdr
 
@@ -919,7 +974,8 @@ multiverse timer uninstall --config "$CONFIG"
   that requires a multiple of 60 whose minute value cron can express.
 - **Windows:** registers one task of the current user for each job in Task
   Scheduler, under `\Multiverse`. `--status-interval-seconds` must be at least
-  60, and a console window is open while a job runs. See
+  60. A console window is open while a job runs, unless `multiverse-quiet.exe`
+  is beside the program. See
   [Host timer on Windows](configuration.md#host-timer-on-windows).
 
 Without `--status-interval-seconds`, `install` writes and loads only the

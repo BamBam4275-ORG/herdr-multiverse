@@ -207,7 +207,9 @@ intended fleet-wide schema:
   `[accounts.<name>.usage.map]` of JSON Pointers (`pct_used` or `pct_left`,
   `scale`, `resets_at`, `window`, `rows`, `aggregate`). See
   [Configured usage providers](ONBOARDING.md#configured-usage-providers)
-  for the full schema and when providers refresh.
+  for the full schema and when providers refresh. An `"http-json"` provider
+  runs the first `curl` on `PATH`; on Windows, the one in its system folder
+  only counts if `PATH` reaches it first.
 
   A Grok seat (`kind = "grok"`) without a `usage` table refreshes live usage
   from `grok usage --json` first (with a short timeout) only from
@@ -4274,21 +4276,36 @@ macOS and Linux ([install guide](install.md#host-timer-for-the-quota-park)).
   the state directory, as on the other systems.
 - **How it runs.** The task starts `multiverse timer run-job <job>`, a hidden
   command that reads the `.json` file, starts the job, and ends with its exit
-  code. No `cmd` or PowerShell takes part.
+  code. If `multiverse-quiet.exe` is beside `multiverse.exe`, the task starts that
+  one, which starts the hidden command without a window. No `cmd` or PowerShell
+  takes part.
 - **Program.** The task runs the `multiverse.exe` that ran `install`, or the one
   that `MULTIVERSE_INVOCATION` names. That must be the path of an `.exe` without
   further words and without `%` or `$(`. Run `install` again after you move it.
+- **Helper.** `multiverse-quiet.exe` takes the name of a job and nothing else. It
+  starts only a regular file with the name `multiverse.exe` in its own folder and
+  never looks into `PATH`. It ends with the exit code of the job, with 2 for wrong
+  words, and with 1 if it could not start the job. It is in the Windows package and
+  in a build with `--features quiet-timer`
+  ([how to build](install.md#windows-preview)).
+- **Which one is used.** `install`, `status` and `refresh` name the program that
+  each run starts and say whether a window opens. `install` decides it: run it
+  again if you add the helper later. If the helper, or `multiverse.exe` beside it,
+  disappears after that, `status` says `loaded: no` and names the file, and
+  `refresh` refuses. The task itself only shows an error in Task Scheduler.
 - **Refusals.** `install`, `refresh` and `uninstall` refuse a task or a file with
   one of these names that `install` did not make, and one that they cannot read.
   `refresh` also refuses while a tick holds `sweep.lock`.
 
 What differs from macOS and Linux:
 
-- **A console window is open while a job runs.** Windows gives a console program
-  a window when Task Scheduler starts it, and a task has no setting against that
-  (its `Hidden` setting only hides it in the list of tasks). The job itself has
-  no window. If you close the window, the job goes on, but Task Scheduler no
-  longer knows that it runs. `sweep.lock` still keeps two ticks apart.
+- **Without the helper, a console window is open while a job runs.** Windows gives
+  a console program a window when Task Scheduler starts it, and a task has no
+  setting against that (its `Hidden` setting only hides it in the list of tasks).
+  The job itself has no window. If you close the window, the job goes on, but Task
+  Scheduler no longer knows that it runs. `sweep.lock` still keeps two ticks apart.
+  Ending the task in Task Scheduler can leave the job running in the same way, with
+  or without the helper.
 - **The status job runs once a minute at most.** `install` refuses a
   `--status-interval-seconds` below 60, the shortest interval that a task can have.
 - **The empty folder `\Multiverse` stays in Task Scheduler** after `uninstall`,
@@ -4297,7 +4314,8 @@ What differs from macOS and Linux:
 Source: [`timer/task_scheduler.rs`](../crates/mv-cli/src/commands/timer/task_scheduler.rs).
 Microsoft: [`schtasks /create`](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/schtasks-create),
 [settings of a task](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-settingstype-complextype),
-[creation of a console](https://learn.microsoft.com/en-us/windows/console/creation-of-a-console).
+[creation of a console](https://learn.microsoft.com/en-us/windows/console/creation-of-a-console),
+[process creation flags](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags).
 
 ## See also
 

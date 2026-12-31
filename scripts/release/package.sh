@@ -1,5 +1,13 @@
 #!/bin/sh
 # Package already-built archives. No builds, network, signing, or publication.
+#
+# Usage: package.sh VERSION COMMIT ARCHIVE_DIR OUTPUT_DIR
+#        package.sh --check RELEASE_DIR
+#        package.sh --windows-zip PROGRAM_DIR OUTPUT.zip
+#   --windows-zip packs the two Windows programs in PROGRAM_DIR and the licence
+#   files into OUTPUT.zip, and writes OUTPUT.zip.sha256. The same programs give
+#   the same bytes. This preview is not part of a release: the other two forms
+#   neither make nor accept it.
 set -eu
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 exec python3 - "$SCRIPT_DIR" "$@" <<'PY'
@@ -13,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import zipfile
 
 scripts = Path(sys.argv[1])
 repo = scripts.parent.parent
@@ -22,6 +31,10 @@ TARGETS = (
     'x86_64-apple-darwin',
     'x86_64-unknown-linux-gnu',
 )
+# The Windows programs and the subsystem that each must have: 3 is a console
+# program, 2 one that Windows gives no window.
+WINDOWS_PROGRAMS = (('multiverse.exe', 3), ('multiverse-quiet.exe', 2))
+LICENCES = ('LICENSE-APACHE', 'LICENSE-MIT')
 
 
 def fail(message):
@@ -50,8 +63,54 @@ def source_and_gate(version, commit):
     subprocess.run(['sh', str(scripts.parent / 'ci/verify-gate.sh'), commit], check=True)
 
 
+def regular_bytes(path):
+    if path.is_symlink() or not path.is_file():
+        fail('not a regular file: ' + path.name)
+    return path.read_bytes()
+
+
+def subsystem(name, data):
+    """The field Subsystem of a 64-bit Windows program for x86."""
+    start = int.from_bytes(data[0x3c:0x40], 'little')
+    optional = start + 24
+    if (data[:2] != b'MZ' or data[start:start + 6] != b'PE\0\0\x64\x86'
+            or data[optional:optional + 2] != b'\x0b\x02' or len(data) < optional + 70):
+        fail('not a Windows program for x86_64: ' + name)
+    return int.from_bytes(data[optional + 68:optional + 70], 'little')
+
+
+def windows_zip(programs, output):
+    checksum = output.with_name(output.name + '.sha256')
+    if output.suffix != '.zip':
+        fail('the output must end in .zip')
+    if any(path.exists() or path.is_symlink() for path in (output, checksum)):
+        fail('immutable output already exists')
+    files = []
+    for name, wanted in WINDOWS_PROGRAMS:
+        data = regular_bytes(programs / name)
+        if subsystem(name, data) != wanted:
+            fail('wrong subsystem: ' + name)
+        files.append((name, data))
+    files += [(name, regular_bytes(repo / name)) for name in LICENCES]
+    # Mode 'x' never replaces a file that appeared meanwhile.
+    with zipfile.ZipFile(output, 'x') as archive:
+        for name, data in files:
+            # Neither the clock nor the system that packs may show in the bytes.
+            entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            entry.create_system = 0
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(entry, data, compresslevel=9)
+    digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    with checksum.open('xb') as stream:
+        stream.write((digest + '  ' + output.name + '\n').encode())
+
+
 try:
     args = sys.argv[2:]
+    if len(args) == 3 and args[0] == '--windows-zip':
+        windows_zip(Path(args[1]), Path(args[2]).absolute())
+        print('package: prepared ' + Path(args[2]).name)
+        sys.exit(0)
     if len(args) == 2 and args[0] == '--check':
         root = Path(args[1]).resolve()
         subprocess.run(['sh', str(scripts / 'verify-release.sh'), '--unsigned', str(root)], check=True)

@@ -528,15 +528,58 @@ fn run_usage_provider_http(
     Ok(bytes)
 }
 
+/// Whether the system starts the file `path` as a program.
+#[cfg(unix)]
+pub fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Whether Windows starts `path`, with or without its `.exe`. The engine
+/// refuses a `.cmd` or `.bat` file, so that is none.
+#[cfg(windows)]
+pub fn is_executable_file(path: &Path) -> bool {
+    let is_program = |path: &Path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            && path.is_file()
+    };
+    let mut with_exe = path.as_os_str().to_owned();
+    with_exe.push(".exe");
+    is_program(path) || is_program(Path::new(&with_exe))
+}
+
+/// The `curl` of a provider refresh: the first one in `path`, the value of
+/// `PATH`. `check` and `doctor` report on this one.
+///
+/// Windows would start another one for the bare name, since it looks into its
+/// own folder before `PATH`. There, folders that are not absolute are skipped: a
+/// repository could put a program of its own into one.
+pub fn curl_program(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "curl.exe" } else { "curl" };
+    std::env::split_paths(path?)
+        .filter(|folder| cfg!(not(windows)) || folder.is_absolute())
+        .map(|folder| folder.join(name))
+        .find(|file| is_executable_file(file))
+}
+
 fn fetch_usage_provider(
     provider: &mv_config::load::UsageProvider,
 ) -> Result<Value, UsageProviderError> {
-    fetch_usage_provider_with_curl(provider, Path::new("curl"))
+    // Unix finds the same one for the bare name.
+    let curl = if cfg!(windows) {
+        curl_program(std::env::var_os("PATH").as_deref())
+    } else {
+        Some(PathBuf::from("curl"))
+    };
+    fetch_usage_provider_with_curl(provider, curl.as_deref())
 }
 
+/// `curl` is `None` if there is none, which only an HTTP provider minds.
 fn fetch_usage_provider_with_curl(
     provider: &mv_config::load::UsageProvider,
-    curl: &Path,
+    curl: Option<&Path>,
 ) -> Result<Value, UsageProviderError> {
     use mv_config::load::UsageKind;
     let started = Instant::now();
@@ -564,7 +607,9 @@ fn fetch_usage_provider_with_curl(
             bytes
         }
         UsageKind::Command => run_usage_provider_command(provider)?,
-        UsageKind::HttpJson => run_usage_provider_http(provider, curl)?,
+        UsageKind::HttpJson => {
+            run_usage_provider_http(provider, curl.ok_or(UsageProviderError::Spawn)?)?
+        }
     };
     if started.elapsed() >= Duration::from_millis(u64::from(provider.timeout_ms)) {
         return Err(UsageProviderError::Timeout);
@@ -2296,9 +2341,38 @@ cat stdin >&2
         curl: &Path,
     ) -> UsageRefresh {
         refresh_usage_provider_with(account, dir, now, |provider| {
-            fetch_usage_provider_with_curl(provider, curl)
+            fetch_usage_provider_with_curl(provider, Some(curl))
         })
         .unwrap()
+    }
+
+    /// Card 20261230-b-2b025d. Fails if the refresh, `check` and `doctor` could
+    /// mean another `curl` than the first one in `PATH`, or if a refresh without
+    /// one looks elsewhere.
+    #[test]
+    fn curl_is_the_first_program_of_that_name_in_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let folders = ["none", "folder", "first", "second"].map(|name| dir.path().join(name));
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+        }
+        std::fs::create_dir(folders[1].join(name)).unwrap();
+        for folder in &folders[2..] {
+            // Any program will do.
+            std::fs::copy(std::env::current_exe().unwrap(), folder.join(name)).unwrap();
+        }
+        let path = std::env::join_paths(&folders).unwrap();
+        assert_eq!(curl_program(Some(&path)), Some(folders[2].join(name)));
+        let path = std::env::join_paths(&folders[..2]).unwrap();
+        assert_eq!(curl_program(Some(&path)), None);
+        assert_eq!(curl_program(None), None);
+
+        let provider = http_capacity_provider(dir.path());
+        assert_eq!(
+            fetch_usage_provider_with_curl(&provider, None),
+            Err(UsageProviderError::Spawn)
+        );
     }
 
     /// Card 20261225-b-9d4944: a loopback token never goes through a proxy.
@@ -2655,7 +2729,7 @@ scale = "percent"
         ] {
             std::fs::write(dir.path().join("response"), response).unwrap();
             assert_eq!(
-                fetch_usage_provider_with_curl(&provider, &curl),
+                fetch_usage_provider_with_curl(&provider, Some(&curl)),
                 Err(UsageProviderError::Parse)
             );
         }
@@ -2667,12 +2741,12 @@ scale = "percent"
         ] {
             let curl = fake_capacity_curl(dir.path(), body);
             assert_eq!(
-                fetch_usage_provider_with_curl(&provider, &curl),
+                fetch_usage_provider_with_curl(&provider, Some(&curl)),
                 Err(expected)
             );
         }
         assert_eq!(
-            fetch_usage_provider_with_curl(&provider, &dir.path().join("missing-curl")),
+            fetch_usage_provider_with_curl(&provider, Some(&dir.path().join("missing-curl"))),
             Err(UsageProviderError::Spawn)
         );
     }
