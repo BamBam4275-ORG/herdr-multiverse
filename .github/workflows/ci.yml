@@ -303,7 +303,8 @@ jobs:
 
   darwin:
     name: darwin macos crates
-    timeout-minutes: 15
+    # The tests take about 14 minutes.
+    timeout-minutes: 25
     if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: macos-latest
     env:
