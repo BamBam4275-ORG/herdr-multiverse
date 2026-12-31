@@ -31,7 +31,6 @@ const SENT: &str = "sent id=hwQ2YpKdmg time=2026-12-29T21:00:00+00:00 status=200
 struct FakeNtfy {
     sandbox: Sandbox,
     dir: PathBuf,
-    program: PathBuf,
 }
 
 impl FakeNtfy {
@@ -41,19 +40,7 @@ impl FakeNtfy {
         fs::write(sandbox.root.join("config/ntfy-token"), TOKEN).unwrap();
         let dir = sandbox.root.join("fake-curl");
         fs::create_dir(&dir).unwrap();
-        #[cfg(unix)]
-        let program = PathBuf::from(env!("CARGO_BIN_EXE_multiverse"));
-        // Windows looks for `curl` beside the program that starts it, then in
-        // its system folder, which has one, and only then on `PATH`.
-        #[cfg(windows)]
-        let program = dir.join("multiverse.exe");
-        #[cfg(windows)]
-        fs::copy(env!("CARGO_BIN_EXE_multiverse"), &program).unwrap();
-        let fake = Self {
-            sandbox,
-            dir,
-            program,
-        };
+        let fake = Self { sandbox, dir };
         fake.answer(ACCEPTED, "200", 0);
         fake
     }
@@ -73,7 +60,7 @@ impl FakeNtfy {
     fn command(&self) -> Command {
         let inherited = std::env::var_os("PATH").unwrap_or_default();
         let path = std::iter::once(self.dir.clone()).chain(std::env::split_paths(&inherited));
-        let mut command = self.sandbox.command(&self.program);
+        let mut command = self.sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
         command
             .env("PATH", std::env::join_paths(path).unwrap())
             .env("MULTIVERSE_NTFY_URL", "http://127.0.0.1:1");
@@ -219,13 +206,11 @@ fn each_failure_is_named_and_the_alert_is_queued() {
         BODY,
     ]);
     assert_code(&output, 0);
-    // Windows still finds the curl of its system folder, which fails to connect.
-    let named = if cfg!(windows) {
-        "no network connection to ntfy"
-    } else {
-        "curl was not found on PATH"
-    };
-    assert!(stderr(&output).contains(named), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("curl was not found on PATH"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 /// Make the sandbox's second project the hub, and return its folder.

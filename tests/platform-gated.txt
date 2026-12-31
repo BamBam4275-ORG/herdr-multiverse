@@ -1272,7 +1272,6 @@ test && windows	crates/mv-state/src/queue_store.rs	tests::telemetry_archive_that
 test && windows	crates/mv-state/src/tasks.rs	tests::sweep_lock_refuses_a_junction_under_its_name
 unix	crates/mv-cli/tests/account_cap_counts.rs	lowered_cap_reports_known_overage_and_refuses_new_dispatch
 unix	crates/mv-cli/tests/account_cap_counts.rs	routed_worker_cap_matrix_agrees_with_accounts_and_dispatch
-unix	crates/mv-cli/tests/activity_worktrees_accounts.rs	activity_send_ask_delivers_and_warns_when_the_notify_hook_binary_is_missing
 unix	crates/mv-cli/tests/activity_worktrees_accounts.rs	worktrees_prune_frees_an_orphaned_build_dir_only_with_yes
 unix	crates/mv-cli/tests/activity_worktrees_accounts.rs	worktrees_prune_lane_frees_its_own_build_dir_and_no_orphaned_one
 unix	crates/mv-cli/tests/activity_worktrees_accounts.rs	worktrees_prune_reports_a_removed_lanes_build_dir_once_per_run

@@ -1282,6 +1282,11 @@ fn prune_failed_start_evidence(
     }
 }
 
+/// A quarantine copy as the reports name it, below the project.
+fn quarantine_path(name: &str) -> String {
+    [".multiverse", "worktree-state", name].join(std::path::MAIN_SEPARATOR_STR)
+}
+
 /// `QuarantineReason`'s own report text, printed next to each
 /// `.multiverse/worktree-state/` copy `--deep` removes or would remove.
 fn quarantine_reason_text(reason: QuarantineReason) -> &'static str {
@@ -1315,7 +1320,8 @@ fn print_quarantine_outcomes(
                 bytes: size,
             } => {
                 println!(
-                    "  deep removed .multiverse/worktree-state/{name} ({size} bytes) — {}",
+                    "  deep removed {} ({size} bytes) — {}",
+                    quarantine_path(name),
                     quarantine_reason_text(*reason)
                 );
                 bytes += size;
@@ -1327,7 +1333,8 @@ fn print_quarantine_outcomes(
                 bytes: size,
             } => {
                 println!(
-                    "  deep would remove .multiverse/worktree-state/{name} ({size} bytes) — {}",
+                    "  deep would remove {} ({size} bytes) — {}",
+                    quarantine_path(name),
                     quarantine_reason_text(*reason)
                 );
                 bytes += size;
@@ -1335,7 +1342,8 @@ fn print_quarantine_outcomes(
             }
             QuarantineOutcome::Kept { name, bytes, holds } => {
                 println!(
-                    "  deep kept .multiverse/worktree-state/{name} ({bytes} bytes) — {}",
+                    "  deep kept {} ({bytes} bytes) — {}",
+                    quarantine_path(name),
                     holds.as_deref().unwrap_or("within quarantine retention")
                 );
             }

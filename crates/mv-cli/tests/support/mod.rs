@@ -433,6 +433,8 @@ recipient = ["sandbox"]
             .env("HERDR_BIN_PATH", fake_binary())
             .env("MV_FAKE_HERDR_STATE", self.root.join("fake-herdr.json"))
             .env("HERDR_PANE_ID", "w52:p1")
+            // No test may send a real alert. Nothing listens on this port.
+            .env("MULTIVERSE_NTFY_URL", "http://127.0.0.1:1")
             .env("CODEX_HOME", self.root.join("codex-home"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.root.join("home/.gitconfig"))
@@ -467,19 +469,13 @@ recipient = ["sandbox"]
     /// Like [`Sandbox::cli`], but with `PATH` replaced by an empty
     /// directory so a test can force "the notify hook (`curl`) is not on
     /// PATH" without touching the host's real `curl` (card
-    /// `20261115-b-51cb75`). Windows looks in its system folder before
-    /// `PATH`, so a curl is found there all the same. It gets the address of a
-    /// port that nothing listens on, and ends with a connection failure like
-    /// the stand-in, without leaving this host.
+    /// `20261115-b-51cb75`).
     pub fn cli_without_curl(&self, args: &[&str]) -> Output {
         let empty_path = self.root.join("no-curl-path");
         fs::create_dir_all(&empty_path).unwrap();
-        #[cfg(windows)]
-        stand_in(&empty_path, "curl", serde_json::json!([{ "code": 7 }]));
         self.command(env!("CARGO_BIN_EXE_multiverse"))
             .current_dir(&self.project)
             .env("PATH", &empty_path)
-            .env("MULTIVERSE_NTFY_URL", "http://127.0.0.1:1")
             .args(args)
             .output()
             .expect("run built multiverse binary")

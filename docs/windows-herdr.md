@@ -74,12 +74,8 @@ in place of shell scripts: a file with a `rules` key answers each call by its
 arguments (`crates/mv-herdr/src/bin/fake-herdr/rules.rs`), and can keep what
 the call read on its standard input.
 `crates/mv-cli/tests/activity_worktrees_accounts.rs` also runs mail and
-worktree maintenance commands with this sandbox. Windows looks for `curl`
-beside the program that starts it, then in the system folder, which has one,
-and only then on `PATH`. So the empty-PATH notify helper gives every `curl`
-the address of a port that nothing listens on, the test of a truly missing
-curl stays Unix-only, and `crates/mv-cli/tests/notify_delivery.rs` starts a
-copy of `multiverse` from the folder of its `curl` stand-in.
+worktree maintenance commands with this sandbox. Its ntfy address is a local
+port that nothing listens on, so no test can send a real alert.
 General subprocess
 assertions run on both platforms, including JSON classification, output caps,
 stdin, retries, argv bytes and line endings. ETXTBSY, executable mode bits, Unix `ps` states,
