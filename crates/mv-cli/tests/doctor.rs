@@ -1,12 +1,13 @@
 //! Project Git checks with isolated config, state, HOME and fake Herdr.
 
-// Unix only: its fake programs are shell scripts.
-#![cfg(unix)]
+#[allow(dead_code)]
+mod support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+
+use mv_core::path::join;
 
 fn doctor(project_name: &str, git_repo: bool, expected_code: i32) -> String {
     doctor_with(project_name, git_repo, expected_code, "", None)
@@ -21,17 +22,19 @@ fn doctor_with(
     extra_config: &str,
     roster: Option<&str>,
 ) -> String {
-    let root = tempfile::tempdir().unwrap();
+    let root = mv_core::test_support::private_tempdir();
     for directory in ["home", "config", "state", "project"] {
         fs::create_dir(root.path().join(directory)).unwrap();
     }
-    let fake = root.path().join("fake-herdr");
-    fs::write(
-        &fake,
-        "#!/bin/sh\ncase \"$*\" in\n  --version) printf 'herdr 0.9.5\\n' ;;\n  'plugin config-dir multiverse') printf '%s\\n' \"$HERDR_PLUGIN_CONFIG_DIR\" ;;\n  *) exit 99 ;;\nesac\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    // Any other call ends with a code of its own and fails the check.
+    let fake = support::stand_in(
+        root.path(),
+        "fake-herdr",
+        serde_json::json!([
+            {"args": ["--version"], "stdout": "herdr 0.9.5\n"},
+            {"args": ["plugin", "config-dir", "multiverse"], "stdout": "config\n"},
+        ]),
+    );
     if let Some(roster) = roster {
         let directory = root.path().join("project/.multiverse");
         fs::create_dir(&directory).unwrap();
@@ -54,10 +57,12 @@ fn doctor_with(
     .unwrap();
     let command = |binary: &Path| {
         let mut command = Command::new(binary);
+        command.env_clear();
+        support::keep_system_environment(&mut command);
         command
-            .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", root.path().join("home"))
+            .env("USERPROFILE", root.path().join("home"))
             .env("HERDR_PLUGIN_CONFIG_DIR", root.path().join("config"))
             .env("HERDR_PLUGIN_STATE_DIR", root.path().join("state"))
             .env("MULTIVERSE_CONFIG", &config)
@@ -131,10 +136,15 @@ fn a_roster_vendor_the_fleet_chain_leaves_out_is_a_warning_only() {
         config_dir = '<<PLACEHOLDER: x>>'\n";
     let roster = "[chains]\nbuilder = ['test-seat', 'grok-seat']\n";
     let output = doctor_with("sandbox", true, 0, chains, Some(roster));
+    let roster = join(Path::new("project"), ".multiverse/roster.toml");
+    let fix = format!(
+        "{}, or add it to `builder` under [projects.sandbox.chains]",
+        roster.display()
+    );
     for part in [
         "warning: project sandbox: roster.toml puts vendor grok in the builder chain",
         "Fix: Remove grok-seat from `builder` under [chains] in ",
-        "project/.multiverse/roster.toml, or add it to `builder` under [projects.sandbox.chains]",
+        &fix,
         "All checks passed.",
     ] {
         assert!(output.contains(part), "missing {part:?}:\n{output}");

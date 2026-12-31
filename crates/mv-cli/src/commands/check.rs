@@ -2016,6 +2016,14 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 NoteKind::TmpScratch,
             ));
         }
+        // Said, because silence here reads as "looked, and all is well".
+        if cfg!(windows) {
+            blocks.push(
+                "advisory scan: idle sleep and leftover temporary copies are not checked on \
+                 Windows."
+                    .to_string(),
+            );
+        }
         blocks.push(format!(
             "review policy:\n  {}",
             format_check_review_policy(&config.review_policy).replace('\n', "\n  ")
@@ -2037,11 +2045,17 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         if dispatch_only {
             unresolved = true;
         }
-        blocks.push(with_onboarding_link(
+        let text = if cfg!(windows) {
+            "warning: NOT inside a Herdr pane (HERDR_PANE_ID is unset).\n  \
+             On Windows that changes nothing yet: `dispatch` and `multiverse start` are not \
+             supported there."
+        } else {
             "warning: NOT inside a Herdr pane (HERDR_PANE_ID is unset).\n  \
              `dispatch` would fail here \u{2014} it splits the pane it runs in.\n  \
              `multiverse start` works from anywhere; run dispatches from a project's pane."
-                .to_string(),
+        };
+        blocks.push(with_onboarding_link(
+            text.to_string(),
             NoteKind::OutsidePane,
         ));
     }
@@ -3313,7 +3327,7 @@ mod tests {
     /// the same way a timed-out probe used to. A host tight enough on
     /// spawnable processes to make `fork`/`posix_spawn` fail transiently
     /// hits exactly that path, which is what made
-    /// `cli_workflows::check_reports_oversized_logs_docker_context_and_idle_sleep_without_writes`
+    /// `setup_and_records::check_reports_oversized_logs_docker_context_and_idle_sleep_without_writes`
     /// flake under load: nothing about that test's own probe sleeps, so
     /// only a non-`Timeout` spawn error could have dropped its "idle-sleep"
     /// text. A nonexistent binary path forces `MissingBinary` deterministically,

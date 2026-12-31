@@ -7,19 +7,16 @@
 //!   `argv[0]` resolvable, `path` readable, stored `last_error` kind) without
 //!   ever printing token values or file contents.
 
-// Unix only: its fake programs are shell scripts.
-#![cfg(unix)]
-
 #[allow(dead_code)]
 mod support;
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use time::{Duration, OffsetDateTime};
 
-use support::{assert_code, stderr, stdout, Sandbox};
+use support::{assert_code, stand_in, stderr, stdout, Sandbox};
 
 fn stamp(t: OffsetDateTime) -> String {
     mv_core::time::format_seconds_utc(t)
@@ -31,19 +28,31 @@ fn call_count(path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+/// A program that must never be called: it notes each call in `calls_file`.
+fn sentinel(folder: &Path, name: &str, calls_file: &Path) -> PathBuf {
+    let answer = serde_json::json!([{
+        "append": {"path": calls_file, "text": "called\n"},
+        "stdout": "{\"left\":99}\n",
+    }]);
+    stand_in(folder, name, answer)
 }
 
-fn make_sentinel_script(path: &Path, calls_file: &Path) {
-    write_executable(
-        path,
-        &format!(
-            "#!/bin/sh\nprintf 'called\\n' >> '{}'\nprintf '{{\"left\":99}}\\n'\n",
-            calls_file.display()
-        ),
-    );
+/// Lets others than the owner read `path`, a file that only its owner could.
+fn let_others_read(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "icacls failed: {output:?}");
+    }
 }
 
 fn prepend_path(dir: &Path) -> OsString {
@@ -55,22 +64,16 @@ fn prepend_path(dir: &Path) -> OsString {
 }
 
 fn path_without_curl(base_dir: &Path) -> OsString {
-    // Provide a directory with `git` symlinked so `doctor`'s git checks can
-    // still run, while deliberately omitting `curl`.
+    // A folder with a `git` for `doctor`'s own checks and no `curl`. The real
+    // `git` cannot be named here: on Windows its folder can hold a `curl` too.
     let bin_dir = base_dir.join("no-curl-bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    if let Some(existing) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&existing) {
-            let candidate = dir.join("git");
-            if candidate.is_file() {
-                let link = bin_dir.join("git");
-                if !link.exists() {
-                    let _ = std::os::unix::fs::symlink(&candidate, &link);
-                }
-                break;
-            }
-        }
-    }
+    let answers = serde_json::json!([
+        {"args": ["-C", "*", "rev-parse", "--is-inside-work-tree"], "stdout": "true\n"},
+        {"args": ["config", "--get", "*"], "stdout": "test\n"},
+        {"code": 1},
+    ]);
+    stand_in(&bin_dir, "git", answers);
     bin_dir.into_os_string()
 }
 
@@ -83,8 +86,7 @@ fn check_and_accounts_agree_on_provider_seat_and_spawn_no_provider() {
     let sandbox = Sandbox::new();
     let state_dir = sandbox.root.join("runtime");
     let sentinel_calls = sandbox.root.join("provider.calls");
-    let sentinel_script = sandbox.root.join("sentinel-provider");
-    make_sentinel_script(&sentinel_script, &sentinel_calls);
+    let sentinel_script = sentinel(&sandbox.root, "sentinel-provider", &sentinel_calls);
 
     let ag_home = sandbox.root.join("ag-home");
     fs::create_dir_all(&ag_home).unwrap();
@@ -259,16 +261,17 @@ fn check_and_doctor_provider_diagnostics_flag_issues_without_printing_secrets() 
     let bin_dir = sandbox.root.join("fake-bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let curl_calls = sandbox.root.join("curl.calls");
-    let fake_curl = bin_dir.join("curl");
-    make_sentinel_script(&fake_curl, &curl_calls);
+    sentinel(&bin_dir, "curl", &curl_calls);
 
     let cmd_calls = sandbox.root.join("cmd.calls");
-    let cmd_script = sandbox.root.join("provider-cmd");
-    make_sentinel_script(&cmd_script, &cmd_calls);
+    let cmd_script = sentinel(&sandbox.root, "provider-cmd", &cmd_calls);
 
     let token_file = sandbox.root.join("auth-token");
-    fs::write(&token_file, format!("{auth_file_secret}\n")).unwrap();
-    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    writeln!(
+        mv_core::private::open_file(&token_file, false).unwrap(),
+        "{auth_file_secret}"
+    )
+    .unwrap();
 
     let usage_file = sandbox.root.join("usage.json");
     fs::write(
@@ -277,12 +280,13 @@ fn check_and_doctor_provider_diagnostics_flag_issues_without_printing_secrets() 
     )
     .unwrap();
 
+    let seat_dir = sandbox.root.join("tmp");
     let config = format!(
         "[accounts.http_env]\n\
          kind = \"local\"\n\
          short = \"he\"\n\
          config_dir_var = \"LOCAL_HOME\"\n\
-         config_dir = \"/tmp\"\n\
+         config_dir = {seat_dir:?}\n\
          pool = \"http:env\"\n\
          [accounts.http_env.usage]\n\
          kind = \"http-json\"\n\
@@ -295,7 +299,7 @@ fn check_and_doctor_provider_diagnostics_flag_issues_without_printing_secrets() 
          kind = \"local\"\n\
          short = \"hf\"\n\
          config_dir_var = \"LOCAL_HOME\"\n\
-         config_dir = \"/tmp\"\n\
+         config_dir = {seat_dir:?}\n\
          pool = \"http:file\"\n\
          [accounts.http_file.usage]\n\
          kind = \"http-json\"\n\
@@ -308,7 +312,7 @@ fn check_and_doctor_provider_diagnostics_flag_issues_without_printing_secrets() 
          kind = \"local\"\n\
          short = \"cm\"\n\
          config_dir_var = \"LOCAL_HOME\"\n\
-         config_dir = \"/tmp\"\n\
+         config_dir = {seat_dir:?}\n\
          pool = \"cmd:seat\"\n\
          [accounts.cmd_seat.usage]\n\
          kind = \"command\"\n\
@@ -320,7 +324,7 @@ fn check_and_doctor_provider_diagnostics_flag_issues_without_printing_secrets() 
          kind = \"local\"\n\
          short = \"fl\"\n\
          config_dir_var = \"LOCAL_HOME\"\n\
-         config_dir = \"/tmp\"\n\
+         config_dir = {seat_dir:?}\n\
          pool = \"file:seat\"\n\
          [accounts.file_seat.usage]\n\
          kind = \"file\"\n\
@@ -441,9 +445,14 @@ fn check_and_doctor_provider_diagnostics_flag_issues_without_printing_secrets() 
         );
     }
 
-    // Subcase C: group-readable `auth_file` (`0o640`). Both `check` and
+    // Subcase C: `auth_file` readable by others (`0o640`). Both `check` and
     // `doctor` must flag the permissions without leaking `auth_file` contents.
-    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o640)).unwrap();
+    let_others_read(&token_file);
+    let refusal = if cfg!(windows) {
+        "auth_file refused: "
+    } else {
+        "auth_file not owner-only (mode 0640)"
+    };
     for (argv, expected_code) in [(&["check"][..], 3), (&["doctor"][..], 1)] {
         let out = sandbox
             .command(env!("CARGO_BIN_EXE_multiverse"))
@@ -458,8 +467,7 @@ fn check_and_doctor_provider_diagnostics_flag_issues_without_printing_secrets() 
         assert_no_secrets(&out);
         let text = stdout(&out);
         assert!(
-            text.contains("http_file (http-json)")
-                && text.contains("auth_file not owner-only (mode 0640)"),
+            text.contains("http_file (http-json)") && text.contains(refusal),
             "{argv:?}:\n{text}"
         );
     }
@@ -491,8 +499,7 @@ fn shared_pool_provider_and_builtin_seats_agree_across_check_and_accounts_in_bot
         let sandbox = Sandbox::new();
         let state_dir = sandbox.root.join("runtime");
         let sentinel_calls = sandbox.root.join("provider.calls");
-        let sentinel_script = sandbox.root.join("sentinel-provider");
-        make_sentinel_script(&sentinel_script, &sentinel_calls);
+        let sentinel_script = sentinel(&sandbox.root, "sentinel-provider", &sentinel_calls);
 
         let ag_home = sandbox.root.join("ag-home");
         fs::create_dir_all(&ag_home).unwrap();
@@ -677,6 +684,7 @@ fn provider_auth_over_plain_http_exits_3_unless_the_host_is_loopback() {
     let sandbox = Sandbox::new();
     let path = sandbox.root.join("config/config.toml");
     let base = fs::read_to_string(&path).unwrap();
+    let seat_dir = sandbox.root.join("tmp");
     for (url, code) in [
         ("http://example.invalid/capacity", 3),
         ("http://127.0.0.1:1/capacity", 0),
@@ -689,7 +697,7 @@ fn provider_auth_over_plain_http_exits_3_unless_the_host_is_loopback() {
                  kind = \"local\"\n\
                  short = \"he\"\n\
                  config_dir_var = \"LOCAL_HOME\"\n\
-                 config_dir = \"/tmp\"\n\
+                 config_dir = {seat_dir:?}\n\
                  pool = \"http:env\"\n\
                  [accounts.http_env.usage]\n\
                  kind = \"http-json\"\n\

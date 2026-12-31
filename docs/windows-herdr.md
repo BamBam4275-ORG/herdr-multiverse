@@ -69,9 +69,11 @@ WMI, are outside the ordinary child/job relationship.
 
 `crates/mv-herdr/tests/run.rs` uses Cargo's compiled `fake-herdr`, copied
 under this checkout's ignored `target/fake-herdr/`. Each copy reads an
-adjacent `.runner.json` response file. General subprocess assertions run on
-both platforms, including JSON classification, output caps, stdin, retries,
-argv bytes and line endings. ETXTBSY, executable mode bits, Unix `ps` states,
+adjacent `.runner.json` response file. The mv-cli tests use the same program
+in place of shell scripts: a file with a `rules` key answers each call by its
+arguments (`crates/mv-herdr/src/bin/fake-herdr/rules.rs`). General subprocess
+assertions run on both platforms, including JSON classification, output caps,
+stdin, retries, argv bytes and line endings. ETXTBSY, executable mode bits, Unix `ps` states,
 process groups and zombies remain platform gated with reasons in the tests.
 The `/bin/sh` quoting round trip remains Unix-only and belongs to the pane
 shell work.

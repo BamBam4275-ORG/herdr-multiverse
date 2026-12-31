@@ -222,7 +222,7 @@ fn seed_legacy_backlog_card(sandbox: &Sandbox) -> String {
 /// `.multiverse/orchestrator.md` — the pre-rename seed filename — present
 /// and stale, so `check --verbose` must report it under the current
 /// terminology. Exact fixture `check_verbose_reports_a_stale_nexus_seed`
-/// (`cli_workflows.rs`) already uses to prove the same thing for `check`
+/// (`setup_and_records.rs`) already uses to prove the same thing for `check`
 /// alone; duplicated here (not imported) because that test lives in a
 /// sibling binary this crate does not expose as a library.
 fn seed_stale_legacy_nexus_seed(sandbox: &Sandbox) {

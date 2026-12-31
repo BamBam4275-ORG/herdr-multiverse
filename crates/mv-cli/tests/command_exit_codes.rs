@@ -14,9 +14,6 @@
 //!
 //! Run with `cargo test -p mv-cli --test command_exit_codes --locked`.
 
-// Unix only: its fake programs are shell scripts.
-#![cfg(unix)]
-
 // Only `Sandbox::new`/`command`/`herdr` and the output helpers are used; the
 // rest of `support` exists for other test binaries.
 #[allow(dead_code)]
@@ -71,6 +68,8 @@ fn write_projectless_config(sandbox: &Sandbox) {
 }
 
 /// A Herdr stand-in that fails every call, so any listing reports an error.
+// Unix only, with the tests of `start` and `stop` that need it.
+#[cfg(unix)]
 fn failing_herdr(sandbox: &Sandbox) -> PathBuf {
     let script = sandbox.root.join("failing-herdr.sh");
     fs::write(&script, "#!/bin/sh\necho 'herdr unavailable' >&2\nexit 1\n").unwrap();
@@ -78,6 +77,7 @@ fn failing_herdr(sandbox: &Sandbox) -> PathBuf {
     script
 }
 
+#[cfg(unix)]
 fn make_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -90,6 +90,8 @@ fn outside(sandbox: &Sandbox) -> PathBuf {
     dir
 }
 
+// Used by the tests of `start` and `stop` only.
+#[cfg(unix)]
 fn assert_stdout_starts_with(output: &Output, prefix: &str) {
     let text = stdout(output);
     assert!(
@@ -110,8 +112,10 @@ fn assert_stderr_starts_with(output: &Output, prefix: &str) {
 
 // ---------------------------------------------------------------------
 // start
+// Unix only: Windows refuses `start` before it reads anything.
 // ---------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn start_without_a_config_file_exits_three() {
     let sandbox = Sandbox::new();
@@ -122,6 +126,7 @@ fn start_without_a_config_file_exits_three() {
     assert_stdout_starts_with(&output, "config error: no config file found at ");
 }
 
+#[cfg(unix)]
 #[test]
 fn start_with_an_invalid_config_exits_three() {
     let sandbox = Sandbox::new();
@@ -131,6 +136,7 @@ fn start_with_an_invalid_config_exits_three() {
     assert_stdout_starts_with(&output, "config error: ");
 }
 
+#[cfg(unix)]
 #[test]
 fn start_with_an_unresolvable_config_path_exits_three() {
     let sandbox = Sandbox::new();
@@ -141,6 +147,7 @@ fn start_with_an_unresolvable_config_path_exits_three() {
     assert_stderr_starts_with(&output, "config error: could not resolve the config path: ");
 }
 
+#[cfg(unix)]
 #[test]
 fn start_with_no_projects_configured_exits_three() {
     let sandbox = Sandbox::new();
@@ -150,6 +157,7 @@ fn start_with_no_projects_configured_exits_three() {
     assert_eq!(stdout(&output), "No projects configured.\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn start_refuses_all_temporary_projects_with_exit_one() {
     let sandbox = Sandbox::new();
@@ -163,6 +171,7 @@ fn start_refuses_all_temporary_projects_with_exit_one() {
     assert_stdout_starts_with(&output, "refusing to create workspaces or start agents: ");
 }
 
+#[cfg(unix)]
 #[test]
 fn start_all_combined_with_named_projects_exits_one() {
     let sandbox = Sandbox::new();
@@ -174,6 +183,7 @@ fn start_all_combined_with_named_projects_exits_one() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn start_reseed_without_targets_exits_one() {
     let sandbox = Sandbox::new();
@@ -185,6 +195,7 @@ fn start_reseed_without_targets_exits_one() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn start_an_unknown_project_exits_three() {
     let sandbox = Sandbox::new();
@@ -193,6 +204,7 @@ fn start_an_unknown_project_exits_three() {
     assert_stderr_starts_with(&output, "no such project: does-not-exist; configured: ");
 }
 
+#[cfg(unix)]
 #[test]
 fn start_names_the_hub_fix_when_the_unconfigured_hub_is_requested() {
     let sandbox = Sandbox::new();
@@ -203,6 +215,7 @@ fn start_names_the_hub_fix_when_the_unconfigured_hub_is_requested() {
     assert!(text.contains("add [projects.multiverse]"), "{text}");
 }
 
+#[cfg(unix)]
 #[test]
 fn start_a_named_project_with_herdr_unreachable_exits_one() {
     let sandbox = Sandbox::new();
@@ -214,6 +227,7 @@ fn start_a_named_project_with_herdr_unreachable_exits_one() {
     assert_stderr_starts_with(&output, "could not list workspaces: ");
 }
 
+#[cfg(unix)]
 #[test]
 fn bare_start_outside_a_project_with_herdr_unreachable_exits_one() {
     let sandbox = Sandbox::new();
@@ -228,8 +242,10 @@ fn bare_start_outside_a_project_with_herdr_unreachable_exits_one() {
 
 // ---------------------------------------------------------------------
 // stop
+// Unix only: closing a workspace's agents is not supported on Windows yet.
 // ---------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn stop_without_a_config_file_exits_three() {
     let sandbox = Sandbox::new();
@@ -240,6 +256,7 @@ fn stop_without_a_config_file_exits_three() {
     assert_stdout_starts_with(&output, "config error: no config file found at ");
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_with_an_invalid_config_exits_three() {
     let sandbox = Sandbox::new();
@@ -249,6 +266,7 @@ fn stop_with_an_invalid_config_exits_three() {
     assert_stdout_starts_with(&output, "config error: ");
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_with_an_unresolvable_config_path_exits_three() {
     let sandbox = Sandbox::new();
@@ -259,6 +277,7 @@ fn stop_with_an_unresolvable_config_path_exits_three() {
     assert_stderr_starts_with(&output, "config error: could not resolve the config path: ");
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_with_no_matching_project_exits_one() {
     let sandbox = Sandbox::new();
@@ -267,6 +286,7 @@ fn stop_with_no_matching_project_exits_one() {
     assert_eq!(stderr(&output), "stop: no matching project\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_with_herdr_unreachable_keeps_the_project_and_exits_one() {
     let sandbox = Sandbox::new();
@@ -283,6 +303,7 @@ fn stop_with_herdr_unreachable_keeps_the_project_and_exits_one() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_reports_a_failed_workspace_close_and_exits_one() {
     let sandbox = Sandbox::new();

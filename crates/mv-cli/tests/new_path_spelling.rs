@@ -89,7 +89,9 @@ fn new_dotdot_path_to_registered_project_takes_already_registered_path() {
     let sandbox = Sandbox::new();
     let spelling = sandbox
         .root
-        .join("recipient/../project with spaces")
+        .join("recipient")
+        .join("..")
+        .join("project with spaces")
         .to_str()
         .unwrap()
         .to_owned();
@@ -97,12 +99,12 @@ fn new_dotdot_path_to_registered_project_takes_already_registered_path() {
     assert_matches_exact(&sandbox, &spelling, &output);
 }
 
-#[cfg(unix)]
 #[test]
 fn new_symlink_to_registered_project_takes_already_registered_path() {
     let sandbox = Sandbox::new();
     let link = sandbox.root.join("linked-project");
-    std::os::unix::fs::symlink(&sandbox.project, &link).unwrap();
+    // On Windows a junction, which leads there like a symlink.
+    mv_core::test_support::link_dir(&sandbox.project, &link);
     let spelling = link.to_str().unwrap().to_owned();
     let output = new_dry_run(&sandbox, &sandbox.project, "sandbox", &spelling);
     assert_matches_exact(&sandbox, &spelling, &output);

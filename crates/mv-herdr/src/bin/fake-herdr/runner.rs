@@ -1,5 +1,6 @@
 //! Data-driven subprocess fixture for mv-herdr's integration tests. A copied
 //! fake reads only its own adjacent `.runner.json`, before normal CLI routing.
+//! A file with `rules` is one of `rules.rs`, for the tests of mv-cli.
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -7,6 +8,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
+
+#[path = "rules.rs"]
+mod rules;
 
 pub(super) fn reply(args: &[String]) -> Option<ExitCode> {
     match args.first().map(String::as_str) {
@@ -35,6 +39,10 @@ pub(super) fn reply(args: &[String]) -> Option<ExitCode> {
         return None;
     }
     let mut response: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    if response.get("rules").is_some() {
+        let rules = serde_json::from_value(response).expect("rules of the stand-in");
+        return rules::answer(&rules, args);
+    }
     if let Some(trace) = response.get("trace").and_then(Value::as_str) {
         fs::write(trace, serde_json::to_vec(args).unwrap()).unwrap();
     }

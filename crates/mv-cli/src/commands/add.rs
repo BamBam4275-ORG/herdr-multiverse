@@ -214,6 +214,14 @@ pub(crate) fn register_project(
     )
 }
 
+/// Whether a configured path names the folder `canonical_path`. Windows opens
+/// one folder by many spellings, `c:/code` and `C:\Code` among them, so there
+/// the folder that the configured path leads to is compared.
+fn names_folder(configured: &Path, canonical_path: &Path) -> bool {
+    configured == canonical_path
+        || (cfg!(windows) && super::canonical(configured).is_ok_and(|path| path == canonical_path))
+}
+
 fn reject_duplicate_project(
     config: &Config,
     canonical_path: &Path,
@@ -226,7 +234,7 @@ fn reject_duplicate_project(
     if config
         .projects
         .values()
-        .any(|project| project_path(project) == Some(canonical_path))
+        .any(|project| project_path(project).is_some_and(|path| names_folder(path, canonical_path)))
     {
         println!(
             "config error: {} is already registered as a project.",

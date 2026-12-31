@@ -171,8 +171,13 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 
     if dry_run {
         println!("Plan for new project '{name}' at {}:", target.display());
+        let make = if cfg!(windows) {
+            "create the folder"
+        } else {
+            "mkdir -p"
+        };
         println!(
-            "1. mkdir -p {} (if it does not already exist)",
+            "1. {make} {} (if it does not already exist)",
             target.display()
         );
         println!("2. git init -q -b main (if not already a repository)");
@@ -186,6 +191,9 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 target.display()
             );
             println!("5. start '{name}'");
+        }
+        if cfg!(windows) {
+            println!("note: the start is not supported on Windows yet and will be left out");
         }
         return Ok(());
     }

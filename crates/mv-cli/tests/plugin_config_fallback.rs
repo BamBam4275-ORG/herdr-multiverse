@@ -7,6 +7,7 @@ mod support;
 use std::fs;
 use std::process::Command;
 
+use mv_core::path::join;
 use support::{assert_code, stderr, stdout, Sandbox};
 
 fn without_config_override(sandbox: &Sandbox) -> Command {
@@ -20,10 +21,11 @@ fn without_config_override(sandbox: &Sandbox) -> Command {
 #[test]
 fn legacy_fallback_with_a_default_plugin_directory_refuses_before_loading_either_config() {
     let sandbox = Sandbox::new();
-    let legacy = sandbox.root.join("home/.config/multiverse/config.toml");
-    let plugin_dir = sandbox
-        .root
-        .join("home/.config/herdr/plugins/config/multiverse");
+    let legacy = join(&sandbox.root, "home/.config/multiverse/config.toml");
+    let plugin_dir = join(
+        &sandbox.root,
+        "home/.config/herdr/plugins/config/multiverse",
+    );
     fs::create_dir_all(&plugin_dir).unwrap();
     // Directory existence alone triggers the refusal, including before the
     // plugin config is created. A malformed legacy file must never be parsed.
@@ -49,10 +51,11 @@ fn legacy_fallback_with_a_default_plugin_directory_refuses_before_loading_either
 #[test]
 fn explicit_config_overrides_still_win_with_both_locations_present() {
     let sandbox = Sandbox::new();
-    let legacy = sandbox.root.join("home/.config/multiverse/config.toml");
-    let plugin_dir = sandbox
-        .root
-        .join("home/.config/herdr/plugins/config/multiverse");
+    let legacy = join(&sandbox.root, "home/.config/multiverse/config.toml");
+    let plugin_dir = join(
+        &sandbox.root,
+        "home/.config/herdr/plugins/config/multiverse",
+    );
     fs::create_dir_all(&plugin_dir).unwrap();
     let plugin_config = plugin_dir.join("config.toml");
     fs::copy(sandbox.root.join("config/config.toml"), &plugin_config).unwrap();
