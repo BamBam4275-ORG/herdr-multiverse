@@ -97,6 +97,37 @@ non-administrator access-control behavior, vendor CLI argument parsing, or
 support for the rest of the workspace. The separate `mv-core`/`mv-win`
 security tests retain their own administrator/NTFS limitations.
 
+## Local decisions page
+
+`multiverse web` opens the private redirect file with
+`rundll32.exe url.dll,FileProtocolHandler`. It shares the provider curl PATH
+search: only absolute PATH folders can supply the Windows executable, without
+searching the current folder or outside PATH. The file is passed as one
+argument without `cmd.exe` or PowerShell, so spaces, `&`, `%` and `^` stay in
+its name. The link and its code never go in the arguments or environment.
+The opener has no console and cannot receive this terminal's Ctrl+C.
+Its exit code does not prove that the browser used the file; the existing
+10-second message offers the link if the browser has not used it.
+`--no-open` continues to print the link immediately.
+
+The server handles Ctrl+C and Ctrl+Break through the same clean exit path.
+`crates/mv-cli/tests/web.rs` runs on Windows too. A compiled `stand_in` keeps
+its exact arguments and a copy of the redirect file before the server removes
+it. PATH contains only the fixture folder. Tests send Ctrl+Break only to the
+group that `mv_win::spawn_console_group` created for that child; its token
+retains a process handle, accepts no caller-supplied process number, and never
+broadcasts. A runner without a console gets one before the children start.
+A two-server test checks that stopping the first leaves the second usable.
+
+The same page, answer, notice, exit-code and cleanup assertions run on every
+system. Unix retains its exact mode-bit assertions; Windows checks the private
+ACL with `mv_core::test_support::is_private`. Tests also inspect parsed JSON
+for leaked paths, check LF records for answers and notices, and pass a file
+path containing spaces and shell metacharacters. Only a real Windows desktop
+can establish default-browser association behavior and the absence of a
+visible opener window. These tests do not start a real browser, use a real
+Herdr, or establish support for the rest of the CLI.
+
 Microsoft references:
 
 - [CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
@@ -108,3 +139,10 @@ Microsoft references:
   supplies the case comparison already used by the Windows process layer.
 - [Job objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
   describes child membership and the WMI exception.
+
+- [GenerateConsoleCtrlEvent](https://learn.microsoft.com/en-us/windows/console/generateconsolectrlevent)
+  documents Ctrl+Break targeting and the zero group id that would broadcast.
+- [Process creation flags](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags)
+  documents detached processes and new console process groups.
+- [Launching URLs from an app](https://learn.microsoft.com/en-us/archive/msdn-magazine/2005/march/making-static-links-keyboard-capable-launching-urls-from-an-app)
+  describes the rundll32 handoff and its lack of a useful URL-opening exit code.

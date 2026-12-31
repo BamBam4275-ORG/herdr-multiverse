@@ -558,6 +558,13 @@ pub fn is_executable_file(path: &Path) -> bool {
 /// repository could put a program of its own into one.
 pub fn curl_program(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let name = if cfg!(windows) { "curl.exe" } else { "curl" };
+    program_on_path(name, path)
+}
+
+/// The first executable called `name` in `path`. On Windows only absolute
+/// folders are searched, so the current directory cannot supply the program.
+/// `name` includes the platform's executable suffix.
+pub fn program_on_path(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path?)
         .filter(|folder| cfg!(not(windows)) || folder.is_absolute())
         .map(|folder| folder.join(name))

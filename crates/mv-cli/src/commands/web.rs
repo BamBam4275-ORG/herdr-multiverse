@@ -38,7 +38,6 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -1238,7 +1237,7 @@ struct RedirectFile {
 impl RedirectFile {
     fn create(place: &Path, link: &str) -> io::Result<Self> {
         // An absolute path is never taken for an option of the opener.
-        let place = fs::canonicalize(place)?;
+        let place = mv_core::path::canonical(place)?;
         let directory = place.join(format!("multiverse-web-{}", &random_hex()?[..16]));
         mv_core::private::create_dir(&directory)?;
         let file = Self { directory };
@@ -1260,36 +1259,58 @@ impl Drop for RedirectFile {
 
 /// The command that opens `file` in the browser. Other accounts can see its
 /// arguments, so it must never get the link.
-#[cfg(unix)]
-fn opener(file: &Path) -> Command {
-    use std::os::unix::process::CommandExt;
+fn opener(file: &Path) -> io::Result<Command> {
+    opener_on_path(file, std::env::var_os("PATH").as_deref())
+}
+
+fn opener_on_path(file: &Path, _path: Option<&std::ffi::OsStr>) -> io::Result<Command> {
+    #[cfg(unix)]
     let mut command = Command::new(if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     });
-    // A process group of its own, or Ctrl-C here would end a browser that
-    // the opener started.
+    #[cfg(windows)]
+    let mut command = {
+        let program = mv_engine::usage::program_on_path("rundll32.exe", _path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no rundll32.exe on PATH"))?;
+        let mut command = Command::new(program);
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
     command
         .arg(file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    command
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Ctrl-C here must not end a browser that the opener started.
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console of its own, and no terminal events from this one.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    Ok(command)
 }
 
-/// Open `file` in the browser, and tell whether the opener took it.
-#[cfg(unix)]
+/// Open `file` in the browser. On Windows the exit code says nothing about
+/// whether the browser used it; Opening's existing deadline reports that.
 fn open_in_browser(file: &Path) -> bool {
-    opener(file).status().is_ok_and(|status| status.success())
-}
-
-/// Nothing opens a browser on Windows yet, so the link is printed at once, as
-/// after an opener that failed.
-#[cfg(windows)]
-fn open_in_browser(_file: &Path) -> bool {
-    false
+    let Ok(mut command) = opener(file) else {
+        return false;
+    };
+    let status = command.status();
+    if cfg!(windows) {
+        status.is_ok()
+    } else {
+        status.is_ok_and(|status| status.success())
+    }
 }
 
 fn link_text(link: &str, lives: Duration) -> String {
@@ -3233,18 +3254,40 @@ mod tests {
 
     const EARLY: Duration = Duration::from_millis(1);
 
-    // Unix only: Windows has no opener yet.
-    #[cfg(unix)]
     #[test]
     fn the_openers_arguments_never_hold_the_link() {
         let handed = Handed::new(Handover::Open, true);
         let file = handed.file();
-        let command = opener(&file);
+        let programs = tempfile::tempdir().unwrap();
+        // Only inspected, never started. The Windows lookup must find this file.
+        fs::write(programs.path().join("rundll32.exe"), b"stand-in").unwrap();
+        let path = std::env::join_paths([programs.path()]).unwrap();
+        let command = opener_on_path(&file, Some(&path)).unwrap();
         let words: Vec<String> = std::iter::once(command.get_program())
             .chain(command.get_args())
             .map(|word| word.to_str().unwrap().to_owned())
             .collect();
+        #[cfg(unix)]
         assert_eq!(words[1..], [file.to_str().unwrap()]);
+        #[cfg(windows)]
+        {
+            assert_eq!(Path::new(&words[0]), programs.path().join("rundll32.exe"));
+            assert_eq!(
+                words[1..],
+                ["url.dll,FileProtocolHandler", file.to_str().unwrap()]
+            );
+            let missing = std::env::join_paths([programs.path().join("missing")]).unwrap();
+            assert!(opener_on_path(&file, Some(&missing)).is_err());
+            assert!(opener_on_path(&file, None).is_err());
+            assert!(opener_on_path(&file, Some(std::ffi::OsStr::new("."))).is_err());
+            // A relative folder with a program must not beat the absolute one.
+            let relative = tempfile::tempdir_in(".").unwrap();
+            let relative_path = PathBuf::from(".").join(relative.path().file_name().unwrap());
+            fs::write(relative_path.join("rundll32.exe"), b"wrong stand-in").unwrap();
+            let path = std::env::join_paths([relative_path.as_path(), programs.path()]).unwrap();
+            let chosen = opener_on_path(&file, Some(&path)).unwrap();
+            assert_eq!(chosen.get_program(), command.get_program());
+        }
         assert!(file.is_absolute());
         let port = handed.server.port;
         for word in words {
@@ -3296,8 +3339,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "before");
     }
 
-    // Unix only: the paths it writes out are Unix paths.
-    #[cfg(unix)]
     #[test]
     fn the_file_goes_to_a_place_of_this_account() {
         let places = |runtime: Option<&str>| private_places(runtime.map(OsString::from));
@@ -3306,22 +3347,38 @@ mod tests {
         for unusable in ["", "relative"] {
             assert_eq!(places(Some(unusable)), [temporary.as_path()]);
         }
-        let runtime = Path::new("/run/user/1000");
+        let runtime = if cfg!(windows) {
+            Path::new(r"C:\Users\person\AppData\Local\Temp")
+        } else {
+            Path::new("/run/user/1000")
+        };
         assert_eq!(places(runtime.to_str()), [runtime, temporary.as_path()]);
 
         // The opener could take a relative path for an option.
         let place = tempfile::tempdir().unwrap();
-        let depth = std::env::current_dir().unwrap().components().count();
-        let relative = Path::new(&"../".repeat(depth)).join(
-            place
-                .path()
-                .canonicalize()
-                .unwrap()
-                .strip_prefix("/")
-                .unwrap(),
-        );
+        #[cfg(unix)]
+        let relative = {
+            let depth = std::env::current_dir().unwrap().components().count();
+            Path::new(&"../".repeat(depth)).join(
+                place
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .strip_prefix("/")
+                    .unwrap(),
+            )
+        };
+        // Stay on the current drive: a Windows temporary folder can be on
+        // another volume, which cannot be expressed by a relative path.
+        #[cfg(windows)]
+        let relative = PathBuf::from(".");
         let file = RedirectFile::create(&relative, "link").unwrap();
         assert!(file.path().is_absolute() && file.path().is_file());
+        let file = RedirectFile::create(place.path(), "link").unwrap();
+        assert_eq!(
+            file.directory.parent(),
+            Some(mv_core::path::canonical(place.path()).unwrap().as_path())
+        );
 
         // A place that cannot be used is passed over.
         let handed = Handed::with(Handover::Open, true, |place| {

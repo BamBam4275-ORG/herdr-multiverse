@@ -9,6 +9,9 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+/// Console-group fixture support; the token can only signal a group it made.
+pub use mv_win::{spawn_console_group, ConsoleGroup};
+
 /// Create a private temporary directory. Its [`TempDir::path`] has no link and
 /// no short name in it, and no `\\?\` in front, which `git` and `cmd.exe` do
 /// not take everywhere.

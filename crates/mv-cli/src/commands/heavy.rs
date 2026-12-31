@@ -6773,21 +6773,31 @@ mod windows {
 
     use clap::ArgMatches;
     use mv_config::load::Config;
-    use signal_hook::consts::signal::SIGINT;
+    use signal_hook::consts::signal::{SIGBREAK, SIGINT};
 
     use crate::exit::Failure;
 
-    /// Notes Ctrl-C instead of ending the program. Windows sends no `SIGTERM`.
+    /// Notes Ctrl-C and Ctrl+Break instead of ending the program.
     pub(in crate::commands) struct SignalFlags {
         sigint: Arc<AtomicBool>,
-        id: signal_hook::SigId,
+        ids: [signal_hook::SigId; 2],
     }
 
     impl SignalFlags {
         pub(in crate::commands) fn install() -> std::io::Result<Self> {
             let sigint = Arc::new(AtomicBool::new(false));
             let id = signal_hook::flag::register(SIGINT, Arc::clone(&sigint))?;
-            Ok(Self { sigint, id })
+            let break_id = match signal_hook::flag::register(SIGBREAK, Arc::clone(&sigint)) {
+                Ok(id) => id,
+                Err(error) => {
+                    signal_hook::low_level::unregister(id);
+                    return Err(error);
+                }
+            };
+            Ok(Self {
+                sigint,
+                ids: [id, break_id],
+            })
         }
 
         pub(in crate::commands) fn take(&self) -> Option<()> {
@@ -6797,7 +6807,9 @@ mod windows {
 
     impl Drop for SignalFlags {
         fn drop(&mut self) {
-            signal_hook::low_level::unregister(self.id);
+            for id in self.ids {
+                signal_hook::low_level::unregister(id);
+            }
         }
     }
 

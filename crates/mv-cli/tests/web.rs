@@ -7,9 +7,6 @@
 //!
 //! Run with `cargo test -p mv-cli --test web --locked`.
 
-// Unix only: the server is stopped by SIGINT, and its fake opener is a shell script.
-#![cfg(unix)]
-
 #[allow(dead_code)]
 mod support;
 
@@ -17,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -25,9 +23,10 @@ use std::time::{Duration, Instant};
 use mv_state::activity::{MessageRecord, ProjectLog, HUB_PROJECT_NAME};
 use mv_state::backlog::{self, BacklogItem};
 use mv_state::nexus_claim::{Claim, TOKEN_ENV};
+#[cfg(unix)]
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
-use support::{assert_code, Sandbox, HANG_GUARD};
+use support::{assert_code, stand_in, Sandbox, HANG_GUARD};
 use time::macros::datetime;
 use time::OffsetDateTime;
 
@@ -37,6 +36,8 @@ const LATE: OffsetDateTime = datetime!(2026-12-29 09:00:00 UTC);
 /// The running program, killed if a test ends without stopping it.
 struct Web {
     child: Child,
+    #[cfg(windows)]
+    group: mv_core::test_support::ConsoleGroup,
     output: BufReader<ChildStdout>,
     /// What it printed up to and including the link, or up to the port when
     /// the opener got the link.
@@ -69,56 +70,98 @@ impl Web {
     /// as an agent's.
     fn by_a_person(sandbox: &Sandbox) -> Command {
         let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
-        command.env_remove("HERDR_PANE_ID");
+        let programs = sandbox.root.join("web-programs");
+        fs::create_dir_all(&programs).unwrap();
+        command.env_remove("HERDR_PANE_ID").env("PATH", programs);
         command
     }
 
-    /// Without `--no-open`. The opener is a script that writes down its
-    /// arguments, one per line; the path it got is returned as well.
+    /// Without `--no-open`. A compiled stand-in keeps the exact arguments
+    /// and the file's contents before saying it is ready.
     fn start_with_opener(sandbox: &Sandbox) -> (Self, PathBuf) {
+        Self::start_with_opener_in(sandbox, &sandbox.root.join("tmp"))
+    }
+
+    fn start_with_opener_in(sandbox: &Sandbox, place: &Path) -> (Self, PathBuf) {
         let programs = sandbox.root.join("programs");
         fs::create_dir(&programs).unwrap();
-        let noted = sandbox.root.join("opened");
-        for name in ["open", "xdg-open"] {
-            let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$NOTED.new\"\n\
-                          /bin/mv \"$NOTED.new\" \"$NOTED\"\n";
-            let path = programs.join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let noted = sandbox.root.join("opened.json");
+        let copied = sandbox.root.join("opened.html");
+        let name = if cfg!(windows) {
+            "rundll32"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let expected = if cfg!(windows) {
+            json!(["url.dll,FileProtocolHandler", "*"])
+        } else {
+            json!(["*"])
+        };
+        let program = stand_in(
+            &programs,
+            name,
+            json!([{
+                "args": expected,
+                "capture_file": {"args": noted, "file": copied},
+                // rundll32's exit code does not say whether the file opened.
+                "code": if cfg!(windows) { 13 } else { 0 },
+            }]),
+        );
+        assert!(program.is_file(), "the fake opener must exist");
         let mut command = Self::by_a_person(sandbox);
         command
             .env("PATH", &programs)
             .env("DISPLAY", ":nowhere")
-            .env("NOTED", &noted)
+            .env("XDG_RUNTIME_DIR", place)
             .arg("web");
         let mut web = Self::launch(command);
         let rest = web.read_until("The open decisions are on a local page at 127.0.0.1:");
         web.port = rest.split_once('.').unwrap().0.parse().unwrap();
-        wait_until("the opener ran", || noted.exists());
-        let words = fs::read_to_string(noted).unwrap();
-        let [file] = words.lines().collect::<Vec<_>>()[..] else {
-            panic!("the opener gets one argument: {words}");
-        };
-        let page = fs::read_to_string(file).unwrap();
+        wait_until("the opener kept its arguments and file", || {
+            fs::read(&noted)
+                .ok()
+                .is_some_and(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).is_ok())
+        });
+        let words: Vec<String> = serde_json::from_slice(&fs::read(noted).unwrap()).unwrap();
+        #[cfg(unix)]
+        assert_eq!(words.len(), 1, "the opener gets one argument: {words:?}");
+        #[cfg(windows)]
+        {
+            assert_eq!(words.len(), 2, "{words:?}");
+            assert_eq!(words[0], "url.dll,FileProtocolHandler");
+        }
+        let file = PathBuf::from(words.last().unwrap());
+        assert!(file.is_absolute());
+        let page = fs::read_to_string(copied).unwrap();
+        assert_eq!(page, fs::read_to_string(&file).unwrap());
         let link = format!("url=http://127.0.0.1:{}/#", web.port);
         let (_, rest) = page.split_once(&link).expect("a link to this port");
         rest.split('"').next().unwrap().clone_into(&mut web.code);
-        assert!(!words.contains(&web.code), "{words}");
-        (web, file.into())
+        for word in &words {
+            assert!(!word.contains(&web.code), "{words:?}");
+            assert!(!word.contains("127.0.0.1"), "{words:?}");
+        }
+        (web, file)
     }
 
     /// It runs, but its port and code are not known yet.
     fn launch(mut command: Command) -> Self {
-        let mut child = command
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run built multiverse binary");
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        let mut child = command.spawn().expect("run built multiverse binary");
+        #[cfg(windows)]
+        let (mut child, group) = mv_core::test_support::spawn_console_group(&mut command)
+            .expect("run built multiverse in its own console group");
         Self {
             output: BufReader::new(child.stdout.take().unwrap()),
             child,
+            #[cfg(windows)]
+            group,
             printed: String::new(),
             port: 0,
             code: String::new(),
@@ -190,9 +233,16 @@ impl Web {
         self.send("POST /answer", &headers, &click)
     }
 
-    /// Ctrl-C, then the exit code and everything printed after the link.
+    /// SIGINT on Unix, Ctrl+Break to the child's own group on Windows.
+    /// Both must take the clean shutdown path, including private-file cleanup.
     fn interrupt(mut self) -> (Option<i32>, String) {
+        #[cfg(unix)]
         kill_process(Pid::from_child(&self.child), Signal::INT).unwrap();
+        #[cfg(windows)]
+        self.group.send_break().unwrap();
+        wait_until("the server stopped cleanly", || {
+            self.child.try_wait().unwrap().is_some()
+        });
         let mut printed = String::new();
         self.output.read_to_string(&mut printed).unwrap();
         let mut errors = self.child.stderr.take().unwrap();
@@ -245,7 +295,7 @@ fn file_card(
 fn hub_that_is_down(sandbox: &Sandbox) -> (PathBuf, String) {
     let hub = sandbox.root.join("hub");
     fs::create_dir_all(&hub).unwrap();
-    let config_path = sandbox.root.join("config/config.toml");
+    let config_path = mv_core::path::join(&sandbox.root, "config/config.toml");
     let mut config = fs::read_to_string(&config_path).unwrap();
     config.push_str(&format!(
         "\n[projects.{HUB_PROJECT_NAME}]\npath = '{}'\n",
@@ -282,6 +332,31 @@ fn files(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     found
+}
+
+/// Inspect parsed strings as well as the wire body: JSON doubles Windows
+/// backslashes, which could hide a leaked path from a raw substring check.
+fn assert_no_project_paths(value: &Value, sandbox: &Sandbox) {
+    match value {
+        Value::String(text) => {
+            let text = mv_core::path::one_spelling(text);
+            for path in [&sandbox.root, &sandbox.project, &sandbox.recipient] {
+                let plain = mv_core::path::plain(path);
+                assert!(!text.contains(plain.to_str().unwrap()), "{text}");
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                assert_no_project_paths(value, sandbox);
+            }
+        }
+        Value::Object(values) => {
+            for value in values.values() {
+                assert_no_project_paths(value, sandbox);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[test]
@@ -392,6 +467,7 @@ fn the_page_shows_every_projects_cards_and_changes_nothing_by_itself() {
         })
     );
     assert!(!body.contains(sandbox.root.to_str().unwrap()), "{body}");
+    assert_no_project_paths(&report, &sandbox);
 
     // The next look is a fresh one.
     backlog::done(&sandbox.recipient, &early.item, "", None).unwrap();
@@ -462,6 +538,12 @@ fn a_click_is_recorded_as_given_on_the_page_and_the_hub_is_told() {
         "answered on the local page, the hub has not passed it on yet"
     );
     assert_eq!(web.interrupt().0, Some(0));
+    // The hub keeps its mail in a folder of its own, so each log names its file.
+    for (project, root) in [("sandbox", &sandbox.project), (HUB_PROJECT_NAME, &hub)] {
+        let bytes = fs::read(ProjectLog::open(project, root).log_path()).unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        assert!(!bytes.contains(&b'\r'), "records keep LF line endings");
+    }
 
     // The hub finds a pointer in its inbox, not a signed answer.
     let told = inbox(&hub, HUB_PROJECT_NAME);
@@ -505,13 +587,12 @@ fn a_page_started_by_an_agent_or_read_only_takes_no_answer() {
     let other = file_card(&sandbox.recipient, "recipient", "First?", "", EARLY);
     backlog::answer(&sandbox.recipient, &other, 1, Some(LATE)).unwrap();
 
-    let lane = sandbox
-        .project
-        .join(".multiverse/worktrees/20261229-builder-abc123/src");
+    let lane = mv_core::path::join(
+        &sandbox.project,
+        ".multiverse/worktrees/20261229-builder-abc123/src",
+    );
     fs::create_dir_all(&lane).unwrap();
-    let failing = sandbox.root.join("failing-herdr.sh");
-    fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&failing, fs::Permissions::from_mode(0o700)).unwrap();
+    let failing = stand_in(&sandbox.root, "failing-herdr", json!([{"code": 1}]));
     let project = sandbox.project.as_path();
     let task = Path::new("20261229-builder-abc123");
     let agents_pane = ("HERDR_PANE_ID", Path::new("w52:p1"));
@@ -608,16 +689,28 @@ fn the_opener_gets_a_private_file_that_is_gone_after_use_and_after_ctrl_c() {
         let (web, file) = Web::start_with_opener(&sandbox);
         let directory = file.parent().unwrap().to_owned();
         assert_eq!(directory.parent(), Some(&*sandbox.root.join("tmp")));
+        #[cfg(unix)]
         for (path, mode) in [(&file, 0o600), (&directory, 0o700)] {
             let found = fs::symlink_metadata(path).unwrap().permissions().mode();
             assert_eq!(found & 0o7777, mode, "{}", path.display());
+        }
+        for path in [&file, &directory] {
+            assert!(
+                mv_core::test_support::is_private(path),
+                "{}",
+                path.display()
+            );
         }
         if use_code {
             web.session();
             wait_until("the file was removed", || !directory.exists());
         }
+        let web_code = web.code.clone();
         let (exit, printed) = web.interrupt();
         assert_eq!(exit, Some(0), "{printed}");
+        assert!(printed.contains("stopped."), "{printed}");
+        assert!(!printed.contains("No browser opened."), "{printed}");
+        assert!(!printed.contains(&web_code), "{printed}");
         assert!(!directory.exists());
     }
 }
@@ -626,7 +719,11 @@ fn the_opener_gets_a_private_file_that_is_gone_after_use_and_after_ctrl_c() {
 fn an_unreadable_project_is_named_without_its_path() {
     let sandbox = Sandbox::new();
     let card = file_card(&sandbox.recipient, "recipient", "First?", "", EARLY);
-    fs::create_dir_all(sandbox.project.join(".multiverse/routing.log")).unwrap();
+    fs::create_dir_all(mv_core::path::join(
+        &sandbox.project,
+        ".multiverse/routing.log",
+    ))
+    .unwrap();
     let web = Web::start(&sandbox, &sandbox.root.join("calls.jsonl"));
     let (body, report) = web.cards(&web.session());
     assert_eq!(report["unreadable"], json!(["sandbox"]));
@@ -636,13 +733,64 @@ fn an_unreadable_project_is_named_without_its_path() {
         "No hub is set up, so nothing passes answers on."
     );
     assert!(!body.contains(sandbox.root.to_str().unwrap()), "{body}");
+    assert_no_project_paths(&report, &sandbox);
 }
 
 #[test]
 fn without_a_config_no_page_is_started() {
     let sandbox = Sandbox::new();
     let missing = sandbox.root.join("missing.toml");
-    let output = sandbox.cli(&["web", "--no-open", "--config", missing.to_str().unwrap()]);
+    let output = Web::by_a_person(&sandbox)
+        .args(["web", "--no-open", "--config", missing.to_str().unwrap()])
+        .output()
+        .unwrap();
     assert_code(&output, 3);
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn a_second_page_starts_while_the_first_runs_and_stops_alone() {
+    let sandbox = Sandbox::new();
+    file_card(&sandbox.project, "sandbox", "Which fix?", "", EARLY);
+    let first = Web::start(&sandbox, &sandbox.root.join("first-calls.jsonl"));
+    let second = Web::start(&sandbox, &sandbox.root.join("second-calls.jsonl"));
+    assert_ne!(first.port, second.port);
+    assert_ne!(first.code, second.code);
+    let first_session = first.session();
+    let second_session = second.session();
+    assert_eq!(
+        first.cards(&first_session).1["cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (exit, printed) = first.interrupt();
+    assert_eq!(exit, Some(0), "{printed}");
+    assert!(printed.contains("stopped."), "{printed}");
+    assert_eq!(
+        second.cards(&second_session).1["cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (exit, printed) = second.interrupt();
+    assert_eq!(exit, Some(0), "{printed}");
+    assert!(printed.contains("stopped."), "{printed}");
+}
+
+#[test]
+fn the_private_file_path_reaches_the_opener_with_spaces_and_shell_metacharacters() {
+    let sandbox = Sandbox::new();
+    let place = sandbox.root.join("file & percent% caret^ space");
+    mv_core::private::create_dir(&place).unwrap();
+    let (web, file) = Web::start_with_opener_in(&sandbox, &place);
+    assert_eq!(file.parent().unwrap().parent(), Some(place.as_path()));
+    assert!(mv_core::test_support::is_private(&file));
+    web.session();
+    wait_until("the private file was removed", || !file.exists());
+    let (exit, printed) = web.interrupt();
+    assert_eq!(exit, Some(0), "{printed}");
+    assert!(printed.contains("stopped."), "{printed}");
 }
