@@ -8,7 +8,8 @@ event, has a job without the repository guard, uses a runs-on
 expression, or if Dependabot's weekly grouped updates drift from policy.
 Also checks that release.yml gates every build on
 scripts/ci/verify-release-commit.sh and builds Linux binaries in the pinned
-image whose glibc docs/install.md documents as the minimum, and drives that script with a fake `gh`
+image whose glibc docs/install.md documents as the minimum, that the Windows
+preview can neither stop nor enter a release, and drives that script with a fake `gh`
 and a throwaway git repository (needs git and jq; no network).
 Dependabot checks use the checked-in block layout and flow lists, also
 without a YAML library; validate YAML syntax separately when editing it.
@@ -49,7 +50,8 @@ REPO_GUARD = "github.repository == 'BamBam4275-ORG/herdr-multiverse'"
 # Standard free GitHub-hosted labels. ubuntu-latest / macos-latest, plus
 # explicit versioned images such as ubuntu-24.04 and macos-14. Suffixes
 # (-large, -xlarge, -intel, -arm) are outside this set. windows-2025
-# is the explicit standard Windows image used by the mv-core and mv-win job.
+# is the explicit standard Windows image: the Windows tests of ci.yml and the
+# preview of release.yml use it.
 STANDARD_LABEL_RE = re.compile(
     r"^(ubuntu-latest|macos-latest|ubuntu-\d+(?:\.\d+)?|macos-\d+|windows-2025)$",
     re.I,
@@ -678,6 +680,45 @@ jobs:
         for job_id, body in jobs.items():
             if job_id != "build-linux":
                 self.assertNotIn("unknown-linux-gnu", body, job_id)
+
+    def test_the_windows_preview_stays_out_of_the_release(self):
+        """Nobody has tried it on a real PC yet, so a release must neither wait
+        for it nor publish or attest it."""
+        target = "x86_64-pc-windows-msvc"
+        text = strip_yaml_comments((WORKFLOWS / "release.yml").read_text())
+        jobs = {job_id: body for job_id, _, body in collect_jobs(text)}
+        needs = {
+            job_id: _split_flow_sequence(match.group(1))
+            for job_id, body in jobs.items()
+            if (match := re.search(r"(?m)^    needs: (.+)$", body))
+        }
+        # Only the rerun hook waits for it, and that one waits for every job.
+        waiting = [job_id for job_id, upstream in needs.items() if "build-windows" in upstream]
+        self.assertEqual(waiting, ["runnerless-rerun"])
+        self.assertCountEqual(needs["runnerless-rerun"], set(jobs) - {"runnerless-rerun"})
+
+        preview = jobs["build-windows"]
+        self.assertEqual(needs["build-windows"], ["verify-version"])
+        self.assertRegex(preview, r"(?m)^    runs-on: windows-2025$")
+        self.assertRegex(preview, rf"(?m)^          name: preview-{target}$")
+        self.assertRegex(preview, r"(?m)^          retention-days: 14$")
+        self.assertNotIn("permissions:", preview)
+        self.assertNotIn("GH_TOKEN", preview)
+        for job_id in ("provenance", "release"):
+            self.assertRegex(jobs[job_id], r"(?m)^          pattern: release-\*$")
+        for job_id, body in jobs.items():
+            if job_id != "build-windows":
+                self.assertNotIn("windows", body.replace("build-windows", ""), job_id)
+        # Every other job that builds uses the same toolchain.
+        toolchains = re.findall(r'(?m)^          toolchain: "(.+)"$', text)
+        self.assertEqual((len(toolchains), len(set(toolchains))), (3, 1), toolchains)
+
+    def test_actions_are_pinned_by_commit(self):
+        for path in workflow_files():
+            for line in path.read_text().splitlines():
+                if re.match(r"\s*(- )?uses:", line):
+                    with self.subTest(workflow=path.name, line=line.strip()):
+                        self.assertRegex(line, r"uses: [\w./-]+@[0-9a-f]{40} # \S")
 
     def test_minimum_glibc_is_documented(self):
         for path in (INSTALL_DOC, CHECKLIST):

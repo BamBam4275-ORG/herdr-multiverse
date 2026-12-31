@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 REPO = Path(__file__).resolve().parents[2]
 HAVE_MINISIGN = shutil.which('minisign') is not None
@@ -465,6 +466,116 @@ class PackageTests(_Fixture):
         dest.parent.mkdir(parents=True)
         shutil.copy2(self.pub, dest)
         self.run_command(['sh', str(self.scripts / 'verify-release.sh'), str(self.output)])
+
+
+def windows_program(subsystem, machine=0x8664):
+    """The start of a Windows program: just the fields that package.sh reads."""
+    data = bytearray(512)
+    data[:2] = b'MZ'
+    data[0x3c:0x40] = (0x80).to_bytes(4, 'little')
+    data[0x80:0x84] = b'PE\0\0'
+    data[0x84:0x86] = machine.to_bytes(2, 'little')
+    data[0x98:0x9a] = (0x20b).to_bytes(2, 'little')
+    data[0x98 + 68:0x98 + 70] = subsystem.to_bytes(2, 'little')
+    return bytes(data)
+
+
+class WindowsZipTests(unittest.TestCase):
+    NAMES = ['multiverse.exe', 'multiverse-quiet.exe', 'LICENSE-APACHE', 'LICENSE-MIT']
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='mv-windows-zip-test-')
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / 'repo'
+        (self.repo / 'scripts/release').mkdir(parents=True)
+        self.script = self.repo / 'scripts/release/package.sh'
+        shutil.copy2(REPO / 'scripts/release/package.sh', self.script)
+        self.programs = self.root / 'programs'
+        self.programs.mkdir()
+        self.data = {
+            'multiverse.exe': windows_program(3), 'multiverse-quiet.exe': windows_program(2),
+            'LICENSE-APACHE': b'apache fixture\n' * 50, 'LICENSE-MIT': b'mit fixture\n',
+        }
+        for name, data in self.data.items():
+            self.path(name).write_bytes(data)
+        # What a build leaves beside the programs stays out.
+        (self.programs / 'multiverse.pdb').write_bytes(b'debug data')
+        self.output = self.root / 'multiverse-preview.zip'
+
+    def path(self, name):
+        return (self.programs if name.endswith('.exe') else self.repo) / name
+
+    def pack(self, output=None):
+        return subprocess.run(['sh', str(self.script), '--windows-zip', str(self.programs),
+                               str(output or self.output)], capture_output=True, text=True, timeout=30)
+
+    def packed(self, output=None):
+        result = self.pack(output)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return (output or self.output).read_bytes()
+
+    def refused(self, text):
+        result = self.pack()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, 'package: ' + text + '\n')
+
+    def test_contents_and_checksum(self):
+        data = self.packed()
+        with zipfile.ZipFile(self.output) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(archive.namelist(), self.NAMES)
+            for entry in archive.infolist():
+                self.assertEqual(archive.read(entry), self.data[entry.filename])
+                self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
+        self.assertEqual(Path(str(self.output) + '.sha256').read_bytes(),
+                         f'{hashlib.sha256(data).hexdigest()}  multiverse-preview.zip\n'.encode())
+
+    def test_the_same_programs_give_the_same_bytes(self):
+        first = self.packed()
+        for number, name in enumerate(self.NAMES):
+            os.utime(self.path(name), (10 ** 9 + number * 1000,) * 2)
+            self.path(name).chmod(0o700)
+        self.assertEqual(self.packed(self.root / 'second.zip'), first)
+
+    def test_missing_or_linked_file_is_refused(self):
+        for name in self.NAMES:
+            with self.subTest(name=name):
+                path = self.path(name)
+                path.unlink()
+                self.refused('not a regular file: ' + name)
+                elsewhere = self.root / 'elsewhere'
+                elsewhere.write_bytes(self.data[name])
+                path.symlink_to(elsewhere)
+                self.refused('not a regular file: ' + name)
+                path.unlink()
+                path.write_bytes(self.data[name])
+        self.assertFalse(self.output.exists())
+
+    def test_wrong_program_is_refused(self):
+        # A helper with a console opens the window that it is there to avoid.
+        for name, wrong in (('multiverse.exe', 2), ('multiverse-quiet.exe', 3)):
+            with self.subTest(name=name):
+                self.path(name).write_bytes(windows_program(wrong))
+                self.refused('wrong subsystem: ' + name)
+                for data in (b'', b'MZ', b'#!/bin/sh\n' * 60, windows_program(3, machine=0xaa64)):
+                    self.path(name).write_bytes(data)
+                    self.refused('not a Windows program for x86_64: ' + name)
+                self.path(name).write_bytes(self.data[name])
+        self.assertFalse(self.output.exists())
+
+    def test_existing_output_is_refused(self):
+        first = self.packed()
+        self.refused('immutable output already exists')
+        self.assertEqual(self.output.read_bytes(), first)
+        self.output.unlink()
+        self.refused('immutable output already exists')
+        self.assertFalse(self.output.exists())
+
+    def test_a_release_does_not_accept_the_zip(self):
+        text = self.script.read_text()
+        targets = text.split('TARGETS = (', 1)[1].split(')', 1)[0]
+        self.assertNotIn('windows', targets)
 
 
 class RealMinisignTests(_Fixture):

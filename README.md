@@ -179,8 +179,9 @@ and command maps. Expect breaking changes between pre-1.0 releases.
   [Install](#install) below).
 - On Linux, glibc 2.31 or newer to run a release binary.
 
-Multiverse does not run on Windows itself yet. Native support is planned,
-but there is no date. Until then, see
+On Windows itself only a part of Multiverse works, and there is no download
+yet: see [Windows (preview)](docs/install.md#windows-preview). To run a fleet
+on a Windows PC, use
 [Multiverse on Windows through WSL](docs/windows-wsl.md).
 
 ## Install

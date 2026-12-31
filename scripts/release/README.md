@@ -68,6 +68,10 @@ messages. Keep its command and deny list outside the repository.
    is not on `main`; see
    [When the release is blocked](../../docs/release/publishing-checklist.md#when-the-release-is-blocked).
    Wait for the Release workflow to succeed before installing from the tag.
+   Its job **preview (x86_64-pc-windows-msvc)** only builds a Windows zip for
+   testers and is not part of the release. If only that job failed, the run is
+   red, but the release is published if **publish release** succeeded. While
+   that job is red, a job that never got a runner is not rerun automatically.
 
 4. After Release succeeds, the Nexus installs that tag on the operator Mac
    with one idempotent command (see
@@ -310,6 +314,14 @@ of any kind is refused, including an identical release. A sibling
 `.<output-name>.lock` serializes packaging. Files are staged and validated
 before the new output directory appears. After an interrupted run, inspect
 any staging directory or lock and remove it only when no packager is running.
+
+`package.sh --windows-zip PROGRAM_DIR OUTPUT.zip` is separate from that. It packs
+`multiverse.exe`, `multiverse-quiet.exe` and both licence files into a flat zip and
+writes `OUTPUT.zip.sha256`. Order and times are fixed, so the same programs give the
+same bytes (with the same version of Python's zlib). It refuses an existing output,
+a link, and a program for another system or subsystem. The four-target packager
+never collects this zip, and it needs no tag or receipt, because the zip is a
+preview and no release asset.
 
 `RELEASE.json` schema 1 uses UTF-8 JSON with two-space indentation and a
 trailing newline. Its keys are ordered `schema_version`, `version`, `tag`,

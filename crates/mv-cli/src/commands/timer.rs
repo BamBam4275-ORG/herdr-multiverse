@@ -114,6 +114,7 @@ use super::accounts::SelfInvocation;
 use super::doctor::{resolve_config_path, state_dir_from_config};
 use crate::exit::Failure;
 
+mod names;
 mod task_scheduler;
 
 /// The launchd label: the plugin id (`herdr-plugin.toml`'s `id`), then the
@@ -1017,7 +1018,7 @@ pub(crate) fn backup_verdict(
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     // Before the config: the job's own file names everything it needs.
     #[cfg(windows)]
-    if let Some((task_scheduler::RUN_JOB, job)) = args.subcommand() {
+    if let Some((names::RUN_JOB, job)) = args.subcommand() {
         return task_scheduler::run_job(job);
     }
     let (config, _source) =

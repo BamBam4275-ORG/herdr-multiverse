@@ -23,10 +23,12 @@
 //!
 //! What does not:
 //!
-//! - **A console window.** Windows gives every console program a console, and with
-//!   it a window, unless the one who starts it says otherwise, and a task has no
-//!   such setting: `Hidden` only hides the task in the list of tasks. So a window
-//!   is open while a job runs. The job itself has none: see `run_job`.
+//! - **A console window**, without the helper. Windows gives every console program
+//!   a console, and with it a window, unless the one who starts it says otherwise,
+//!   and a task has no such setting: `Hidden` only hides the task in the list of
+//!   tasks. So the task starts [`QUIET`], which is no console program, when that is
+//!   beside our program. Without it, a window is open while a job runs. The job
+//!   itself has none: see `run_job`.
 //! - **Less than a minute.** Task Scheduler repeats a task every minute at most.
 //! - **The task folder.** `schtasks.exe` cannot delete `\Multiverse`, so it stays,
 //!   empty, after `uninstall`.
@@ -45,17 +47,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    argv, every, must_run, plist_seconds, print_plan, refuse_read_only, remove_file, shown,
-    tick_running_error, xml_escape, Host, Job, Runner, TimerState, MARKER,
+    argv, every, must_run,
+    names::{PROGRAM, RUN_JOB, STATUS_WRITE, SWEEP_TICK},
+    plist_seconds, print_plan, refuse_read_only, remove_file, shown, tick_running_error,
+    xml_escape, Host, Job, Runner, TimerState, MARKER,
 };
 use crate::exit::Failure;
 
-/// The hidden subcommand of `timer` that a task runs.
-pub(super) const RUN_JOB: &str = "run-job";
-
-/// The names of the jobs, which are also what [`RUN_JOB`] takes.
-const SWEEP_TICK: &str = "sweep-tick";
-const STATUS_WRITE: &str = "status-write";
+/// The helper of the Windows package, `src/bin/multiverse-quiet.rs`: it takes the
+/// name of a job and starts the [`PROGRAM`] beside it without a window.
+const QUIET: &str = "multiverse-quiet.exe";
 
 /// The shortest interval that a task can have.
 /// Microsoft: [Interval](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-interval-repetitiontype-element).
@@ -148,6 +149,12 @@ impl Files {
         self.both().into_iter().find(|path| !path.exists())
     }
 
+    /// The program that the task starts. It is read from our file and not from the
+    /// scheduler, whose answer went through the code page of a console.
+    fn starts(&self) -> Option<PathBuf> {
+        starts(&read_text(&self.definition).ok()?)
+    }
+
     fn refuse_foreign(&self) -> Result<(), Failure> {
         for path in self.both() {
             let ours = match read_text(path) {
@@ -199,6 +206,42 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<(), Failure> {
         .map_err(|e| failed(format!("timer: cannot write {}: {e}", path.display())))
 }
 
+/// The helper beside `program`, if it can start that one: it only starts a regular
+/// file with the name [`PROGRAM`].
+fn quiet_beside(program: &Path) -> Option<PathBuf> {
+    let is_file = |path: &Path| path.symlink_metadata().is_ok_and(|found| found.is_file());
+    let is_ours = program
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(PROGRAM));
+    let quiet = program.with_file_name(QUIET);
+    (is_ours && is_file(program) && is_file(&quiet)).then_some(quiet)
+}
+
+/// The program that a task starts, and whether a window opens.
+fn described(starts: &Path) -> String {
+    let window = if is_quiet(starts) {
+        "without a window".to_owned()
+    } else {
+        format!("a window will open during every run, because {QUIET} is not used")
+    };
+    format!("{} ({window})", starts.display())
+}
+
+fn is_quiet(starts: &Path) -> bool {
+    starts.file_name().is_some_and(|name| name == QUIET)
+}
+
+/// Why a task that starts `starts` cannot run its job any more. Only the helper is
+/// looked at: `install` chose it because it was there.
+fn broken(starts: &Path) -> Option<String> {
+    (is_quiet(starts) && quiet_beside(&starts.with_file_name(PROGRAM)).is_none()).then(|| {
+        format!(
+            "{} is missing, or {PROGRAM} beside it; run `multiverse timer install` again",
+            starts.display()
+        )
+    })
+}
+
 /// The definition of the task. It names no value of the job, because others may
 /// be able to read a task.
 ///
@@ -219,6 +262,14 @@ fn definition(
     let interval = match job {
         Job::SweepTick => format!("PT{}M", interval_seconds / 60),
         Job::StatusWrite => format!("PT{interval_seconds}S"),
+    };
+    let program = Path::new(&host.program[0]);
+    let (starts, arguments) = match quiet_beside(program) {
+        Some(quiet) => (quiet, job_name(job).to_owned()),
+        None => (
+            program.to_owned(),
+            format!("timer {RUN_JOB} {}", job_name(job)),
+        ),
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -260,8 +311,8 @@ fn definition(
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{program}</Command>
-      <Arguments>timer {RUN_JOB} {name}</Arguments>
+      <Command>{starts}</Command>
+      <Arguments>{arguments}</Arguments>
       <WorkingDirectory>{folder}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -270,8 +321,7 @@ fn definition(
         marker = xml_escape(MARKER),
         first = mv_core::time::format_seconds_utc(first.into()),
         sid = xml_escape(sid),
-        program = xml_escape(&host.program[0]),
-        name = job_name(job),
+        starts = xml_escape(&starts.display().to_string()),
         folder = xml_escape(&host.task_dir.display().to_string()),
     )
 }
@@ -280,6 +330,16 @@ fn definition(
 fn element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let after = xml.split_once(&format!("<{tag}>"))?.1;
     Some(after.split_once(&format!("</{tag}>"))?.0.trim())
+}
+
+/// The program that a definition of ours starts.
+fn starts(definition: &str) -> Option<PathBuf> {
+    let text = element(definition, "Command")?
+        .replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&");
+    Some(PathBuf::from(text))
 }
 
 /// The interval of a task in seconds. Task Scheduler may write another form of
@@ -576,6 +636,7 @@ pub(super) fn install(
             .collect();
         let commands: Vec<Vec<String>> = changes.iter().map(Change::create).collect();
         print_plan(out, &files, &commands);
+        out.push_str(&each_run(&changes));
         return Ok(());
     }
     mv_core::private::ensure_dir(&host.task_dir).map_err(|e| {
@@ -610,7 +671,18 @@ pub(super) fn install(
             host.job_log_path(change.job).display()
         ));
     }
+    out.push_str(&each_run(&changes));
     Ok(())
+}
+
+/// The line of `install` that says what the tasks start. It is the same program
+/// for every job.
+fn each_run(changes: &[Change]) -> String {
+    changes
+        .first()
+        .and_then(|change| starts(&change.new[1]))
+        .map(|starts| format!("timer: each run starts {}\n", described(&starts)))
+        .unwrap_or_default()
 }
 
 /// Removes the tasks and files of both jobs, and keeps the logs. A run that is
@@ -706,7 +778,7 @@ fn refuse_while_a_tick_runs(
 
 /// Register every installed task again from its file and start it once. That
 /// brings back a task that somebody deleted, disabled or changed. A program that
-/// was moved needs `install`.
+/// was moved needs `install`, and so does a helper that is gone or came later.
 pub(super) fn refresh(
     host: &Host,
     runner: &mut impl Runner,
@@ -720,7 +792,14 @@ pub(super) fn refresh(
         files.refuse_foreign()?;
         let registered = ours_is_registered(runner, &name)?;
         match files.missing() {
-            None => present.push((job, name, files, registered)),
+            None => {
+                if let Some(why) = files.starts().and_then(|starts| broken(&starts)) {
+                    return Err(failed(format!(
+                        "timer: the task {name} cannot start: {why}"
+                    )));
+                }
+                present.push((job, name, files, registered));
+            }
             Some(missing) if registered => {
                 return Err(failed(format!(
                     "timer: the task {name} is registered, but {} is missing; run \
@@ -772,6 +851,9 @@ pub(super) fn refresh(
             continue;
         }
         out.push_str(&format!("timer: refreshed {name}\n"));
+        if let Some(starts) = files.starts() {
+            out.push_str(&format!("  each run starts {}\n", described(&starts)));
+        }
     }
     if errors.is_empty() {
         Ok(())
@@ -781,16 +863,21 @@ pub(super) fn refresh(
 }
 
 /// Report one job. As on macOS, "installed" is about the files and "loaded"
-/// about the scheduler: a task that is there, ours and not disabled.
+/// about the scheduler: a task that is there, ours, not disabled, and whose helper
+/// is still there.
 pub(super) fn status(
     host: &Host,
     runner: &mut impl Runner,
     out: &mut String,
     job: Job,
 ) -> Result<TimerState, Failure> {
-    let (label, loaded_label) = match job {
-        Job::SweepTick => ("timer", "loaded"),
-        Job::StatusWrite => ("status job", "status job loaded"),
+    let (label, loaded_label, starts_label) = match job {
+        Job::SweepTick => ("timer", "loaded", "each run starts"),
+        Job::StatusWrite => (
+            "status job",
+            "status job loaded",
+            "each run of the status job starts",
+        ),
     };
     let name = task_name(job, &current_sid(runner)?);
     let files = Files::of(host, job);
@@ -819,10 +906,13 @@ pub(super) fn status(
             path.display()
         )),
     }
+    let starts = files.starts().filter(|_| missing.is_none());
+    let broken = starts.as_deref().and_then(broken);
     let (loaded, why) = match registered {
         Registered::Ours(xml) if xml.contains("<Enabled>false</Enabled>") => {
             (Some(false), "is disabled".to_owned())
         }
+        Registered::Ours(_) if broken.is_some() => (Some(false), "cannot start".to_owned()),
         Registered::Ours(_) => (Some(true), String::new()),
         Registered::Absent => (Some(false), String::new()),
         Registered::Foreign => (
@@ -838,6 +928,10 @@ pub(super) fn status(
     };
     let space = if why.is_empty() { "" } else { " " };
     out.push_str(&format!("{loaded_label}: {answer} ({name}{space}{why})\n"));
+    if let Some(starts) = starts {
+        let what = broken.map_or_else(|| described(&starts), |why| format!("nothing; {why}"));
+        out.push_str(&format!("{starts_label}: {what}\n"));
+    }
     Ok(TimerState {
         installed: missing.is_none(),
         interval_minutes: seconds.map(|seconds| seconds / 60),
@@ -916,8 +1010,8 @@ fn job_command(file: &JobFile, program: &Path) -> std::process::Command {
 /// exit code of the job, so Task Scheduler shows that one.
 ///
 /// The job gets a console without a window (`CREATE_NO_WINDOW`), and what it
-/// starts shares that one. The window of this process is the one that Windows
-/// opened for the task.
+/// starts shares that one. If this process has a window, it is the one that Windows
+/// opened for the task. Started by [`QUIET`], it has none.
 ///
 /// Waiting is what lets Task Scheduler see that the job still runs. If somebody
 /// closes the window of this process, the job goes on: it has another console.

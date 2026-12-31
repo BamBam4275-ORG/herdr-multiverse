@@ -23,6 +23,7 @@ use clap::ArgMatches;
 use mv_board::layout::{sanitize_field, sanitize_multiline};
 
 use mv_config::load::{Config, Project, UsageKind};
+use mv_engine::usage::{curl_program, is_executable_file};
 
 use super::MIGRATE_FIX_LINE;
 use crate::exit::{Failure, ERROR};
@@ -383,27 +384,6 @@ fn is_safe_absolute_path(path: &str) -> bool {
     Path::new(path).is_absolute() && !path.chars().any(char::is_control)
 }
 
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
-/// Whether Windows starts `path`, with or without its `.exe`. The engine
-/// refuses a `.cmd` or `.bat` file, so that is none.
-#[cfg(windows)]
-fn is_executable_file(path: &Path) -> bool {
-    let is_program = |path: &Path| {
-        path.extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-            && path.is_file()
-    };
-    let mut with_exe = path.as_os_str().to_owned();
-    with_exe.push(".exe");
-    is_program(path) || is_program(Path::new(&with_exe))
-}
-
 pub(crate) fn command_resolvable(program: &str, path_env: Option<&OsStr>) -> bool {
     if program.is_empty() {
         return false;
@@ -505,7 +485,7 @@ fn diagnose_spec(
 
     match spec.kind {
         UsageKind::HttpJson => {
-            if command_resolvable("curl", path_env) {
+            if curl_program(path_env).is_some() {
                 parts.push("curl on PATH".to_string());
             } else {
                 parts.push("curl missing from PATH".to_string());
