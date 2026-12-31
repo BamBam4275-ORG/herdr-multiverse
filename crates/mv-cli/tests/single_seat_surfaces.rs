@@ -139,6 +139,21 @@ fn project_body(config: &str, name: &str) -> String {
     rest[..rest.find("\n[").unwrap_or(rest.len())].to_owned()
 }
 
+/// The entry of `name` in `status --json`: how the program itself reads the
+/// config.
+fn status_of(sandbox: &Sandbox, name: &str) -> serde_json::Value {
+    let status = cli(sandbox, &["status", "--json"]);
+    assert_code(&status, 0);
+    let status: serde_json::Value = serde_json::from_str(&stdout(&status)).unwrap();
+    status["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|project| project["name"] == name)
+        .unwrap()
+        .clone()
+}
+
 #[test]
 fn plain_status_shows_single_vendor_review_and_borrowed_critics() {
     let sandbox = Sandbox::new();
@@ -214,15 +229,7 @@ fn add_with_seat_writes_only_the_seat_key_and_keeps_comments() {
     assert!(body.contains("seat = \"seat-b\""), "{body}");
     assert!(!block.contains("queue"), "{block}");
     assert!(!block.contains("max_lanes"), "{block}");
-    let status = cli(&sandbox, &["status", "--json"]);
-    assert_code(&status, 0);
-    let status: serde_json::Value = serde_json::from_str(&stdout(&status)).unwrap();
-    let project = status["projects"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "project-d")
-        .unwrap();
+    let project = status_of(&sandbox, "project-d");
     assert_eq!(project["seat"], "seat-b");
     assert_eq!(project["queue"], "own");
     assert_eq!(project["single_vendor_review"], true);
@@ -276,8 +283,6 @@ fn add_with_an_unknown_seat_exits_2_and_leaves_config_byte_identical() {
     assert_eq!(fs::read(config_path(&sandbox)).unwrap(), before);
 }
 
-// Unix only: starts an agent, which is not supported on Windows yet.
-#[cfg(unix)]
 #[test]
 fn new_with_an_unknown_seat_exits_2_before_creating_anything() {
     let sandbox = Sandbox::new();
@@ -306,8 +311,6 @@ fn new_with_an_unknown_seat_exits_2_before_creating_anything() {
     assert_eq!(fs::read(config_path(&sandbox)).unwrap(), before);
 }
 
-// Unix only: starts an agent, which is not supported on Windows yet.
-#[cfg(unix)]
 #[test]
 fn new_with_seat_registers_the_project_pinned() {
     let sandbox = Sandbox::new();
@@ -351,8 +354,25 @@ fn new_with_seat_registers_the_project_pinned() {
     let body = project_body(&after, "project-e");
     assert!(body.contains("seat = \"seat-a\""), "{body}");
     assert!(!block.contains("queue"), "{block}");
-    let config = mv_config::load::load_config(&config_path(&sandbox)).unwrap();
-    let placement = config.placement("project-e");
-    assert_eq!(placement.seat.as_deref(), Some("seat-a"));
-    assert!(placement.is_own_queue());
+    #[cfg(unix)]
+    {
+        let config = mv_config::load::load_config(&config_path(&sandbox)).unwrap();
+        let placement = config.placement("project-e");
+        assert_eq!(placement.seat.as_deref(), Some("seat-a"));
+        assert!(placement.is_own_queue());
+    }
+    let project = status_of(&sandbox, "project-e");
+    assert_eq!(project["seat"], "seat-a");
+    assert_eq!(project["queue"], "own");
+    // Windows makes and registers the project, and says what it left out.
+    if cfg!(windows) {
+        let text = stdout(&output);
+        assert!(
+            text.contains(
+                "note: project-e was created and registered, but did not start: \
+                 starting a Nexus is not supported on Windows yet"
+            ),
+            "{text}"
+        );
+    }
 }

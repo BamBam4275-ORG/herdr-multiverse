@@ -1,6 +1,3 @@
-// Unix only: its tests run the launch command in a shell.
-#![cfg(unix)]
-
 #[allow(dead_code)]
 mod support;
 
@@ -12,7 +9,8 @@ fn write_claim(sandbox: &Sandbox, token: &str) {
     fs::write(
         sandbox.project.join(".multiverse/nexus.claim"),
         serde_json::to_vec(&serde_json::json!({
-            "project_root": sandbox.project,
+            // As the program writes it: with `\\?\` in front on Windows.
+            "project_root": fs::canonicalize(&sandbox.project).unwrap(),
             "workspace_id": "w52",
             "pane_id": "w52:p1",
             "agent_name": "sandbox-nexus",
@@ -63,6 +61,40 @@ fn interactive(sandbox: &Sandbox) {
         .unwrap()
         .replace("kind = \"codex\"", "kind = \"codex\"\ninteractive = true");
     fs::write(path, format!("lend_interactive_to_workers = true\n{text}")).unwrap();
+}
+
+/// An open Nexus with its claim, both left behind by `start`.
+#[cfg(unix)]
+fn open_nexus(sandbox: &Sandbox) {
+    interactive(sandbox);
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+}
+
+/// The same on Windows, which refuses `start` but closes a Nexus.
+#[cfg(windows)]
+fn open_nexus(sandbox: &Sandbox) {
+    const AGENT: &str = "sandbox-nexu-te";
+    interactive(sandbox);
+    let reply = sandbox.herdr(&[
+        "workspace",
+        "create",
+        "--label",
+        "sandbox",
+        "--cwd",
+        sandbox.project.to_str().unwrap(),
+    ]);
+    let reply: serde_json::Value = serde_json::from_slice(&reply.stdout).unwrap();
+    let pane = &reply["result"]["root_pane"];
+    let (workspace, pane) = (
+        pane["workspace_id"].as_str().unwrap(),
+        pane["pane_id"].as_str().unwrap(),
+    );
+    sandbox.herdr(&["agent", "start", AGENT, "--pane", pane, "--kind", "codex"]);
+    mv_state::nexus_claim::Claim::fresh(&sandbox.project, workspace, pane, AGENT)
+        .unwrap()
+        .write()
+        .unwrap();
+    fs::write(sandbox.project.join(".multiverse").join("start.lock"), "").unwrap();
 }
 
 fn claim(sandbox: &Sandbox) -> mv_state::nexus_claim::Claim {
@@ -140,9 +172,7 @@ fn guarded_writes_refuse_without_changes_and_readers_remain_available() {
     );
     assert_code(&output, 2);
     assert!(stderr(&output).contains(
-        &sandbox
-            .project
-            .join(".multiverse/nexus.claim")
+        &mv_state::nexus_claim::path(&sandbox.project)
             .display()
             .to_string()
     ));
@@ -159,6 +189,7 @@ fn guarded_writes_refuse_without_changes_and_readers_remain_available() {
 }
 
 /// The vendor auth dispatch clears for a seat with no `command`.
+#[cfg(unix)]
 const INHERITED_AUTH: [&str; 3] = [
     "CLAUDE_CODE_AUTH_TOKEN",
     "ANTHROPIC_API_KEY",
@@ -169,6 +200,7 @@ const INHERITED_AUTH: [&str; 3] = [
 /// holds a Nexus token and inherited vendor auth, with a fake `codex` that
 /// records its environment. Returns the variable names that agent received.
 /// Fails if the line never starts the agent.
+#[cfg(unix)]
 fn launched_agent_variables(sandbox: &Sandbox, typed: &str) -> Vec<String> {
     let bin = sandbox.root.join("vendor-bin");
     fs::create_dir(&bin).unwrap();
@@ -210,6 +242,8 @@ fn launched_agent_variables(sandbox: &Sandbox, typed: &str) -> Vec<String> {
 /// Revert: drop `MULTIVERSE_NEXUS_TOKEN` from `start_agent_in_pane`'s `vars`
 /// (seat with no `command`) or from `command_launch_line_with_cd` (seat with
 /// one), and that seat's agent records the token.
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn current_and_tokenless_dispatch_work_and_lanes_clear_the_token() {
     for seat_command in [false, true] {
@@ -379,6 +413,8 @@ fn messages_verify_only_the_current_sender_and_never_a_relay() {
     assert!(!log.inbox_messages().unwrap().last().unwrap().nexus_verified);
 }
 
+// Unix only: starts a Nexus, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn nexus_launch_passes_token_in_creation_environment_never_in_typed_text() {
     let sandbox = Sandbox::new();
@@ -416,8 +452,7 @@ fn nexus_launch_passes_token_in_creation_environment_never_in_typed_text() {
 #[test]
 fn down_without_a_claim_does_not_create_a_start_lock() {
     let sandbox = Sandbox::new();
-    interactive(&sandbox);
-    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+    open_nexus(&sandbox);
     fs::remove_file(mv_state::nexus_claim::path(&sandbox.project)).unwrap();
     let lock = sandbox.project.join(".multiverse/start.lock");
     fs::remove_file(&lock).unwrap();
@@ -438,6 +473,8 @@ fn down_without_a_claim_does_not_create_a_start_lock() {
         .is_none());
 }
 
+// Unix only: starts a Nexus, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn start_claim_is_private_preserved_on_reseed_and_rotated_after_pane_loss() {
     use std::os::unix::fs::PermissionsExt;
@@ -500,6 +537,8 @@ fn start_claim_is_private_preserved_on_reseed_and_rotated_after_pane_loss() {
     );
 }
 
+// Unix only: starts and stops a Nexus, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn stop_removes_only_the_claim_of_the_closed_session() {
     let sandbox = Sandbox::new();
@@ -520,8 +559,7 @@ fn stop_removes_only_the_claim_of_the_closed_session() {
 #[test]
 fn down_removes_the_captured_claim_after_wrapped_close() {
     let sandbox = Sandbox::new();
-    interactive(&sandbox);
-    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+    open_nexus(&sandbox);
     let before = claim(&sandbox);
     fs::write(
         sandbox.project.join(".multiverse/PASSDOWN.md"),
@@ -540,6 +578,8 @@ fn down_removes_the_captured_claim_after_wrapped_close() {
     assert!(!before.token.is_empty());
 }
 
+// Unix only: starts and stops a Nexus, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn failed_close_preserves_the_claim_and_a_replacement_during_close_survives() {
     use std::os::unix::fs::PermissionsExt;
@@ -613,7 +653,7 @@ os.execv(os.environ['CLAIM_REAL_FAKE'], [os.environ['CLAIM_REAL_FAKE'], *sys.arg
 #[test]
 fn a_retired_hub_token_cannot_act_on_a_different_project() {
     let sandbox = Sandbox::new();
-    let hub = sandbox.root.join("runtime/home");
+    let hub = mv_core::path::join(&sandbox.root, "runtime/home");
     fs::create_dir_all(&hub).unwrap();
     let config_path = sandbox.root.join("config/config.toml");
     let mut config = fs::read_to_string(&config_path).unwrap();
@@ -654,5 +694,13 @@ fn a_retired_hub_token_cannot_act_on_a_different_project() {
         .args(args)
         .output()
         .unwrap();
+    // The guard lets the current hub act. Windows then refuses the start.
+    if cfg!(windows) {
+        assert_code(&output, 1);
+        assert!(
+            stderr(&output).contains("dispatch: starting an agent is not supported on Windows yet")
+        );
+        return;
+    }
     assert_code(&output, 0);
 }

@@ -2445,14 +2445,14 @@ impl From<String> for StartOneError {
 /// Uses `config_path` when supplied (so `multiverse --config X new ... --yes`
 /// starts from the same resolved config file `new` just registered into);
 /// falls back to [`resolve_config_path`]`(None)` when `None`. A blocked
-/// project is refused before any Herdr call.
+/// project is refused before any Herdr call, and on Windows before the start
+/// itself is: its roster needs the same correction there.
 pub(crate) fn start_one_by_path(
     name: &str,
     path: &Path,
     reseed: bool,
     config_path: Option<&Path>,
 ) -> Result<String, StartOneError> {
-    refuse_start_on_windows()?;
     let config_path = match config_path {
         Some(path) => path.to_path_buf(),
         None => {
@@ -2472,6 +2472,7 @@ pub(crate) fn start_one_by_path(
     if let Some(refusal) = blocked_launch_refusal(&config, name) {
         return Err(StartOneError::Blocked(refusal));
     }
+    refuse_start_on_windows()?;
     let seat_account = config.nexus_account(name);
 
     let mut herdr = ProcessHerdr;
@@ -2511,10 +2512,10 @@ pub(crate) fn start_on_seat<H: Herdr>(
     path: &Path,
     seat: &Account,
 ) -> Result<String, String> {
-    refuse_start_on_windows()?;
     if let Some(refusal) = blocked_launch_refusal(config, &project.name) {
         return Err(refusal);
     }
+    refuse_start_on_windows()?;
     let configured_paths = config.projects.values().filter_map(|p| project_path(p));
     if let Some(refusal) = temporary_projects_refusal(configured_paths) {
         return Err(refusal);

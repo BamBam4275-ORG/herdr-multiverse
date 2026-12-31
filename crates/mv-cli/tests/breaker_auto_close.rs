@@ -4,9 +4,6 @@
 //!
 //! Run: cargo test -p mv-cli --test breaker_auto_close --locked
 
-// Unix only: its fake programs are scripts that run by their first line.
-#![cfg(unix)]
-
 #[allow(dead_code)]
 mod support;
 
@@ -77,7 +74,10 @@ fn add_unused_pool(sandbox: &Sandbox) {
         home.display(),
     ));
     fs::write(&config_path, config).unwrap();
+    #[cfg(unix)]
     mv_config::load::load_config(&config_path).expect("unused seat fixture must load");
+    #[cfg(windows)]
+    assert_code(&sandbox.cli(&["projects"]), 0);
     let state_dir = sandbox.root.join("runtime");
     let mut entries = breaker_store::load(&state_dir).unwrap();
     entries.insert("codex:unused".to_string(), entries[POOL].clone());
@@ -130,6 +130,8 @@ fn sweep_closes_recovered_automatic_fences_on_bare_tick_and_halted_passes() {
 // Revert: replace resolve_with's persisting adapter with real_breaker alone.
 // The invalid title stops dispatch after selection, before admission can hide
 // the missing selection write by persisting the same close itself.
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn dispatch_selects_the_recovered_seat_and_persists_the_close() {
     let sandbox = Sandbox::new();
@@ -156,6 +158,8 @@ fn dispatch_selects_the_recovered_seat_and_persists_the_close() {
 // Revert: remove the admission recheck's .persisting(). The fake restores
 // the recoverable trip only once dispatch holds its fleet lock, after both
 // selection passes, so only admission can persist this second close.
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn admission_recheck_persists_a_close_after_selection() {
     use std::os::unix::fs::PermissionsExt;
@@ -278,7 +282,10 @@ fn a_fresh_eighty_percent_gauge_leaves_a_manual_fence_open() {
     let before = bytes(&sandbox);
     assert_code(&sandbox.cli(&["sweep", "--tick"]), 0);
     assert_eq!(bytes(&sandbox), before);
-    let refused = sandbox.dispatch("Inspect manual fence", &["--yes"]);
+    // Windows refuses every start before it looks at a seat; a preview makes
+    // the same choice of a seat there.
+    let mode = if cfg!(windows) { "--dry-run" } else { "--yes" };
+    let refused = sandbox.dispatch("Inspect manual fence", &[mode]);
     assert_code(&refused, 3);
     assert!(
         stderr(&refused).contains("every account in the Scout chain for 'sandbox' is unavailable"),

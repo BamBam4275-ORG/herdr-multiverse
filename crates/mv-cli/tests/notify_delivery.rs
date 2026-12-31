@@ -3,23 +3,20 @@
 //! without ringing for an old alert, and uses one place when both the old
 //! default folder and the Herdr plugin's exist (card `20261229-b-65bafd`).
 //!
-//! `curl` is always a fake first on `PATH`, `MULTIVERSE_NTFY_URL` always
+//! `curl` is always a fake that is found first, `MULTIVERSE_NTFY_URL` always
 //! names a loopback port nothing listens on, and config, state and HOME are
 //! the sandbox's own, so nothing here can reach a real ntfy server.
-
-// Unix only: its fake programs are shell scripts.
-#![cfg(unix)]
 
 #[allow(dead_code)]
 mod support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use mv_core::path::join;
 use mv_state::notify::{load_outbox, save_outbox, QueuedNotification};
-use support::{assert_code, stderr, stdout, Sandbox};
+use support::{assert_code, stand_in, stderr, stdout, Sandbox};
 use time::{Duration, OffsetDateTime};
 
 const TOPIC: &str = "private-topic-6f1c";
@@ -34,6 +31,7 @@ const SENT: &str = "sent id=hwQ2YpKdmg time=2026-12-29T21:00:00+00:00 status=200
 struct FakeNtfy {
     sandbox: Sandbox,
     dir: PathBuf,
+    program: PathBuf,
 }
 
 impl FakeNtfy {
@@ -43,36 +41,41 @@ impl FakeNtfy {
         fs::write(sandbox.root.join("config/ntfy-token"), TOKEN).unwrap();
         let dir = sandbox.root.join("fake-curl");
         fs::create_dir(&dir).unwrap();
-        let curl = dir.join("curl");
-        fs::write(
-            &curl,
-            format!(
-                "#!/bin/sh\ncd '{}' || exit 99\n{{ echo request; cat; }} >> requests\n\
-                 cat reply\nexit \"$(cat exit)\"\n",
-                dir.display()
-            ),
-        )
-        .unwrap();
-        // The fake must be executable to be found on PATH.
-        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
-        let fake = Self { sandbox, dir };
+        #[cfg(unix)]
+        let program = PathBuf::from(env!("CARGO_BIN_EXE_multiverse"));
+        // Windows looks for `curl` beside the program that starts it, then in
+        // its system folder, which has one, and only then on `PATH`.
+        #[cfg(windows)]
+        let program = dir.join("multiverse.exe");
+        #[cfg(windows)]
+        fs::copy(env!("CARGO_BIN_EXE_multiverse"), &program).unwrap();
+        let fake = Self {
+            sandbox,
+            dir,
+            program,
+        };
         fake.answer(ACCEPTED, "200", 0);
         fake
     }
 
     /// What `curl --write-out '\n%{http_code}'` prints, and its exit code.
-    fn answer(&self, body: &str, status: &str, exit: i32) {
-        fs::write(self.dir.join("reply"), format!("{body}\n{status}")).unwrap();
-        fs::write(self.dir.join("exit"), exit.to_string()).unwrap();
+    fn answer(&self, body: &str, status: &str, exit: u8) {
+        let requests = self.dir.join("requests");
+        let rule = serde_json::json!({
+            "append": {"path": requests, "text": "request\n"},
+            "append_stdin": requests,
+            "stdout": format!("{body}\n{status}"),
+            "code": exit,
+        });
+        stand_in(&self.dir, "curl", serde_json::json!([rule]));
     }
 
     fn command(&self) -> Command {
-        let mut path = self.dir.clone().into_os_string();
-        path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
-        let mut command = self.sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::iter::once(self.dir.clone()).chain(std::env::split_paths(&inherited));
+        let mut command = self.sandbox.command(&self.program);
         command
-            .env("PATH", path)
+            .env("PATH", std::env::join_paths(path).unwrap())
             .env("MULTIVERSE_NTFY_URL", "http://127.0.0.1:1");
         command
     }
@@ -216,7 +219,13 @@ fn each_failure_is_named_and_the_alert_is_queued() {
         BODY,
     ]);
     assert_code(&output, 0);
-    assert!(stderr(&output).contains("curl was not found on PATH"));
+    // Windows still finds the curl of its system folder, which fails to connect.
+    let named = if cfg!(windows) {
+        "no network connection to ntfy"
+    } else {
+        "curl was not found on PATH"
+    };
+    assert!(stderr(&output).contains(named), "{}", stderr(&output));
 }
 
 /// Make the sandbox's second project the hub, and return its folder.
@@ -402,9 +411,9 @@ impl Places {
     fn new(ntfy: &FakeNtfy) -> Self {
         let home = ntfy.sandbox.root.join("home");
         Self {
-            old: home.join(".config/multiverse"),
-            plugin: home.join(".config/herdr/plugins/config/multiverse"),
-            plugin_state: home.join(".local/state/herdr/plugins/multiverse"),
+            old: join(&home, ".config/multiverse"),
+            plugin: join(&home, ".config/herdr/plugins/config/multiverse"),
+            plugin_state: join(&home, ".local/state/herdr/plugins/multiverse"),
         }
     }
 

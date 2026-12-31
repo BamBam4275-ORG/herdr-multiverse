@@ -268,10 +268,16 @@ fn enable_interactive_nexus_and_hub(sandbox: &Sandbox) -> std::path::PathBuf {
 /// `HERDR_PANE_ID` when driving a command that resolves "am I a dispatched
 /// task" through live pane identity.
 #[cfg(unix)]
-fn dispatch_live_scout(sandbox: &Sandbox) -> &'static str {
+fn dispatch_live_scout(sandbox: &Sandbox) -> String {
     let output = sandbox.dispatch("Map the repository", &["--yes"]);
     assert_code(&output, 0);
-    "w52:p100"
+    "w52:p100".to_owned()
+}
+
+/// The same agent on Windows, which refuses `dispatch`.
+#[cfg(windows)]
+fn dispatch_live_scout(sandbox: &Sandbox) -> String {
+    sandbox.seed_finished_scout()
 }
 
 /// A single recorded, done task dispatched under the legacy writing-role
@@ -432,8 +438,6 @@ fn start_project_and_hub_batch_never_leaks_a_retired_role_name() {
 // backlog done / reopen refused as a dispatched caller
 // ---------------------------------------------------------------------
 
-// Unix only: starts an agent, which is not supported on Windows yet.
-#[cfg(unix)]
 #[test]
 fn backlog_done_refusal_as_a_dispatched_caller_never_leaks_a_retired_role_name() {
     let sandbox = Sandbox::new();
@@ -463,8 +467,6 @@ fn backlog_done_refusal_as_a_dispatched_caller_never_leaks_a_retired_role_name()
     assert!(diagnostic.contains("Nexus"), "{diagnostic}");
 }
 
-// Unix only: starts an agent, which is not supported on Windows yet.
-#[cfg(unix)]
 #[test]
 fn backlog_reopen_refusal_as_a_dispatched_caller_never_leaks_a_retired_role_name() {
     let sandbox = Sandbox::new();
@@ -623,8 +625,6 @@ fn tasks_reclaimable_never_leaks_a_retired_role_name() {
     );
 }
 
-// Unix only: starts an agent, which is not supported on Windows yet.
-#[cfg(unix)]
 #[test]
 fn workers_listing_never_leaks_a_retired_role_name() {
     let sandbox = Sandbox::new();

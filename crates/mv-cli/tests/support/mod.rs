@@ -467,8 +467,10 @@ recipient = ["sandbox"]
     /// Like [`Sandbox::cli`], but with `PATH` replaced by an empty
     /// directory so a test can force "the notify hook (`curl`) is not on
     /// PATH" without touching the host's real `curl` (card
-    /// `20261115-b-51cb75`). Windows can still find its system curl; there
-    /// a stand-in returns a connection failure instead, without any network.
+    /// `20261115-b-51cb75`). Windows looks in its system folder before
+    /// `PATH`, so a curl is found there all the same. It gets the address of a
+    /// port that nothing listens on, and ends with a connection failure like
+    /// the stand-in, without leaving this host.
     pub fn cli_without_curl(&self, args: &[&str]) -> Output {
         let empty_path = self.root.join("no-curl-path");
         fs::create_dir_all(&empty_path).unwrap();
@@ -477,6 +479,7 @@ recipient = ["sandbox"]
         self.command(env!("CARGO_BIN_EXE_multiverse"))
             .current_dir(&self.project)
             .env("PATH", &empty_path)
+            .env("MULTIVERSE_NTFY_URL", "http://127.0.0.1:1")
             .args(args)
             .output()
             .expect("run built multiverse binary")
@@ -504,6 +507,47 @@ recipient = ["sandbox"]
         ];
         args.extend_from_slice(extra);
         self.cli(&args)
+    }
+
+    /// What `dispatch` of a scout leaves behind once its agent is done, for
+    /// tests of the commands that look at it: Windows refuses `dispatch`
+    /// itself. The agent is still in its pane, whose id is returned.
+    #[cfg(windows)]
+    pub fn seed_finished_scout(&self) -> String {
+        const AGENT: &str = "sandbox-scou-te";
+        let reply = self.herdr(&[
+            "workspace",
+            "create",
+            "--label",
+            "sandbox",
+            "--cwd",
+            self.project.to_str().unwrap(),
+        ]);
+        let reply: serde_json::Value = serde_json::from_slice(&reply.stdout).unwrap();
+        let pane = reply["result"]["root_pane"]["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        self.herdr(&["agent", "start", AGENT, "--pane", &pane, "--kind", "codex"]);
+        let now = mv_core::time::now_stamp();
+        let task = format!("{}-scout-abcdef", now[..10].replace('-', ""));
+        let state = self.project.join(".multiverse");
+        let directory = state.join("tasks").join(&task);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            state.join("routing.log"),
+            format!(
+                "{now}\tevent=dispatch\ttask={task}\tproject=sandbox\trole=scout\taccount=test-seat\tpool=codex:integration\toutcome=chain-primary\tagent={AGENT}\n\
+                 {now}\tevent=started\ttask={task}\tpane={pane}\n"
+            ),
+        )
+        .unwrap();
+        let brief = directory.join("brief.md");
+        fs::write(&brief, "# Scout task\n").unwrap();
+        // The fake writes the result and the status beside the brief.
+        let prompt = format!("Read `{}`", brief.display());
+        self.herdr(&["agent", "prompt", AGENT, &prompt]);
+        pane
     }
 
     /// Spawns `dispatch` in the background against a `HERDR_BIN_PATH`
