@@ -21,7 +21,7 @@ all = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "deny"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
